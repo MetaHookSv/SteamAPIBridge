@@ -51,6 +51,13 @@ struct MockHostForwardedData
     uint16_t favoriteQueryPort;
     uint32_t favoriteFlags;
     uint32_t favoriteLastPlayed;
+    // Breakpad registration.
+    int      breakpadCalls;
+    char     breakpadVersion[16];
+    char     breakpadDate[16];
+    char     breakpadTime[16];
+    bool     breakpadFullMemoryDumps;
+    uint32_t breakpadAppID;
 };
 // Answers MockHostServerListAnswer, MockHostPingAnswer and MockHostPlayersAnswer queue for the next
 // client dispatch, as Steam answers ISteamMatchmakingServers requests in SteamAPI_RunCallbacks.

@@ -135,8 +135,45 @@ void Unavailable(const char* missing)
     uint32_t launchBytes = 9;
     assert(SB_UNAVAILABLE == SteamBridge_UserGetLaunchCommandLine(launch, sizeof(launch), &launchBytes));
     assert(0 == launch[0] && 0 == launchBytes);
+    assert(SB_UNAVAILABLE == SteamBridge_HostUseBreakpadCrashHandler(missing, "1", "Oct  7 2024", "19:00:27", 0));
+    assert(SB_UNAVAILABLE == SteamBridge_HostSetBreakpadAppID(70));
     SteamBridge_HostRunCallbacks();
     SteamBridge_HostShutdown();
+}
+// True while address is inside a loaded module.
+bool IsLoaded(const void* address)
+{
+#if defined(_WIN32)
+    HMODULE module{};
+    return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCSTR>(address), &module) != 0;
+#else
+    Dl_info info{};
+    return dladdr(address, &info) != 0;
+#endif
+}
+// Runs last: the handler keeps the runtime loaded for the rest of the process.
+void Breakpad(const char* mock)
+{
+    assert(SB_INVALID_ARGUMENT == SteamBridge_HostUseBreakpadCrashHandler(mock, nullptr, "Oct  7 2024", "19:00:27", 0));
+    assert(SB_OK == SteamBridge_HostInit(mock, 0));
+    // The handler must be installed before the host initializes Steam.
+    assert(SB_INVALID_ARGUMENT == SteamBridge_HostUseBreakpadCrashHandler(mock, "1", "Oct  7 2024", "19:00:27", 0));
+    SteamBridge_HostShutdown();
+    assert(0 == forwarded()->breakpadCalls);
+
+    assert(SB_OK == SteamBridge_HostUseBreakpadCrashHandler(mock, "10257", "Oct  7 2024", "19:00:27", 1));
+    assert(1 == forwarded()->breakpadCalls && forwarded()->breakpadFullMemoryDumps);
+    assert(!std::strcmp("10257", forwarded()->breakpadVersion) && !std::strcmp("Oct  7 2024", forwarded()->breakpadDate) && !std::strcmp("19:00:27", forwarded()->breakpadTime));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_HostUseBreakpadCrashHandler(mock, "10257", "Oct  7 2024", "19:00:27", 1));
+    assert(1 == forwarded()->breakpadCalls);
+    assert(SB_OK == SteamBridge_HostSetBreakpadAppID(70));
+    assert(70 == forwarded()->breakpadAppID);
+
+    // A host session over the pinned runtime still loads and unloads its own reference.
+    assert(SB_OK == SteamBridge_HostInit(mock, 1));
+    SteamBridge_HostShutdown();
+    assert(SB_OK == SteamBridge_HostSetBreakpadAppID(10));
+    assert(10 == forwarded()->breakpadAppID);
 }
 void Client(const char* mock)
 {
@@ -649,5 +686,7 @@ int main(int argc, char** argv)
     Apps(argv[1]);
     Servers(argv[1]);
     DedicatedServer(argv[1]);
+    Breakpad(argv[1]);
     platform::UnloadRuntime(module);
+    assert(IsLoaded(reinterpret_cast<const void*>(mock::stat)));
 }

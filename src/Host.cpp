@@ -37,6 +37,8 @@ using GetUserFn          = HSteamUser(S_CALLTYPE*)();
 using FindInterfaceFn    = void*(S_CALLTYPE*)(HSteamUser, const char*);
 using RegisterCallbackFn = void(S_CALLTYPE*)(CCallbackBase*, int);
 using UnregisterFn       = void(S_CALLTYPE*)(CCallbackBase*);
+using UseBreakpadFn      = void(S_CALLTYPE*)(const char*, const char*, const char*, bool, void*, PFNPreMinidumpCallback);
+using SetBreakpadAppIDFn = void(S_CALLTYPE*)(uint32);
 
 // Keep in sync with SteamGameServer_InitEx in steam/steam_gameserver.h.
 constexpr char GameServerInterfaceVersions[] =
@@ -100,6 +102,8 @@ struct Host
     bool                                                 utilsFromServer{};
     std::vector<std::unique_ptr<SteamBridgeFakeUDPPort>> ports;
 } host;
+// The runtime that holds the Breakpad handler. Its reference is never released.
+platform::Module breakpadRuntime{};
 
 // Copies a truncated, NUL-terminated string; capacity must be nonzero.
 void CopyText(char* destination, size_t capacity, const char* source)
@@ -476,6 +480,33 @@ void SteamBridge_HostSetMatchmakingCallback(SteamBridgeMatchmakingCallback callb
 {
     host.matchmakingFn   = callback;
     host.matchmakingUser = user;
+}
+SteamBridgeStatus SteamBridge_HostUseBreakpadCrashHandler(const char* runtimePath, const char* version, const char* date, const char* time, uint32_t fullMemoryDumps)
+{
+    if (!version || !date || !time || breakpadRuntime || host.module) return SB_INVALID_ARGUMENT;
+    auto module = platform::LoadRuntime(runtimePath);
+    if (!module) return SB_UNAVAILABLE;
+    auto useBreakpad = Resolve<UseBreakpadFn>(module, "SteamAPI_UseBreakpadCrashHandler");
+    if (!useBreakpad)
+    {
+        platform::UnloadRuntime(module);
+        return SB_UNAVAILABLE;
+    }
+    breakpadRuntime = module;
+    useBreakpad(version, date, time, fullMemoryDumps != 0, nullptr, nullptr);
+    return SB_OK;
+}
+SteamBridgeStatus SteamBridge_HostSetBreakpadAppID(uint32_t appID)
+{
+    // A bridge loaded after the handler was installed finds the runtime by name.
+    auto module = breakpadRuntime;
+    if (!module) module = host.module;
+    if (!module) module = platform::FindRuntime();
+    if (!module) return SB_UNAVAILABLE;
+    auto setAppID = Resolve<SetBreakpadAppIDFn>(module, "SteamAPI_SetBreakpadAppID");
+    if (!setAppID) return SB_UNAVAILABLE;
+    setAppID(appID);
+    return SB_OK;
 }
 
 SteamBridgeStatus SteamBridge_UserInitiateGameConnection(void* ticket, uint32_t capacity, uint64_t serverSteamID, uint32_t serverIP, uint16_t serverPort, uint32_t secure, uint32_t* size)
