@@ -99,6 +99,13 @@ only uses the game server functions.
   SteamNetworkingFakeIPResult reach the server callback during
   `SteamBridge_ServerRunCallbacks`. Fields are copied out of
   Steam's payloads; IP addresses and ports pass through unchanged.
+* Crash reporting: `SteamBridge_HostUseBreakpadCrashHandler` installs Steam's Breakpad
+  handler (`SteamAPI_UseBreakpadCrashHandler`) once per process, before
+  `SteamBridge_HostInit`. The handler lives in the runtime, so the bridge keeps that
+  runtime loaded for the rest of the process; later host sessions still load and unload
+  their own reference, and a host can unload the bridge after the call.
+  `SteamBridge_HostSetBreakpadAppID` sets the reported application ID on the runtime that
+  is already loaded and never loads one.
 
 Host functions are not thread-safe; call them from the host's main thread. FakeIP port
 send, receive and cleanup may run on any thread while the port exists, and the networking

@@ -439,6 +439,15 @@ extern "C"
     }
     S_API void S_CALLTYPE SteamAPI_RegisterCallback(CCallbackBase* callback, int) { callbacks.push_back(callback); }
     S_API void S_CALLTYPE SteamAPI_UnregisterCallback(CCallbackBase* callback) { std::erase(callbacks, callback); }
+    S_API void S_CALLTYPE SteamAPI_UseBreakpadCrashHandler(const char* version, const char* date, const char* time, bool fullMemoryDumps, void*, PFNPreMinidumpCallback)
+    {
+        ++forwarded.breakpadCalls;
+        std::snprintf(forwarded.breakpadVersion, sizeof(forwarded.breakpadVersion), "%s", version);
+        std::snprintf(forwarded.breakpadDate, sizeof(forwarded.breakpadDate), "%s", date);
+        std::snprintf(forwarded.breakpadTime, sizeof(forwarded.breakpadTime), "%s", time);
+        forwarded.breakpadFullMemoryDumps = fullMemoryDumps;
+    }
+    S_API void S_CALLTYPE SteamAPI_SetBreakpadAppID(uint32 appID) { forwarded.breakpadAppID = appID; }
 
     // Fixture control.
     S_API void S_CALLTYPE MockHostSetFailInit(int value) { failInit = value; }

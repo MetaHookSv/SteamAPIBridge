@@ -179,6 +179,17 @@ extern "C"
     STEAMBRIDGE_API void STEAMBRIDGE_CALL SteamBridge_HostRunCallbacks(void);
     STEAMBRIDGE_API void STEAMBRIDGE_CALL SteamBridge_HostSetClientCallback(SteamBridgeClientCallback callback, void* user);
 
+    // Installs Steam's Breakpad crash handler (SteamAPI_UseBreakpadCrashHandler). Call it once per
+    // process before SteamBridge_HostInit; runtimePath is as for SteamBridge_HostInit. The handler
+    // lives in the runtime, so the bridge keeps the runtime loaded for the rest of the process,
+    // even after this bridge is unloaded. date is "Mmm dd yyyy" and time "hh:mm:ss" (__DATE__ and
+    // __TIME__). SB_INVALID_ARGUMENT: a string is NULL, the handler is already installed or the
+    // host session is active; SB_UNAVAILABLE: the runtime or the export is missing.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HostUseBreakpadCrashHandler(const char* runtimePath, const char* version, const char* date, const char* time, uint32_t fullMemoryDumps);
+    // Sets the application ID that Breakpad reports crashes under. It uses the loaded runtime and
+    // does not load one; SB_UNAVAILABLE: no runtime is loaded or the export is missing.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HostSetBreakpadAppID(uint32_t appID);
+
     // Writes the client's connection ticket for a game server; *size receives its length.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_UserInitiateGameConnection(void* ticket, uint32_t capacity, uint64_t serverSteamID, uint32_t serverIP, uint16_t serverPort, uint32_t secure, uint32_t* size);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_UserTerminateGameConnection(uint32_t serverIP, uint16_t serverPort);
