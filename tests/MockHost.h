@@ -30,6 +30,9 @@ struct MockHostForwardedData
     int      messagesReleased;
     int      fakeIPPorts;
     int      debugLevel;
+    int      snsFlags, snsKey, snsValue, snsScope;
+    int      connectionsAtListenerClose, listenersAtGroupDestroy, handlesAtSNSUnregister;
+    bool     snsLinger;
     // Server list requests (the SB_SERVER_LIST_* kind), their first filter and the calls made on them.
     int      listKind;
     uint32_t listAppID;
@@ -84,5 +87,7 @@ enum
     MOCK_HOST_SHUTDOWNS        = 0,
     MOCK_HOST_SERVER_SHUTDOWNS = 1,
     MOCK_HOST_CALLBACKS        = 2,
-    MOCK_HOST_QUEUED           = 3
+    MOCK_HOST_QUEUED           = 3,
+    MOCK_SNS_MESSAGES,
+    MOCK_SNS_HANDLES
 };

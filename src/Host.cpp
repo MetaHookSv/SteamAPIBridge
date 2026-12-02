@@ -1,4 +1,5 @@
 #include "Platform.h"
+#include "SNS.h"
 #include <steam/steam_api.h>
 #include <steam/steam_gameserver.h>
 #include <steam/steamnetworkingfakeip.h>
@@ -126,6 +127,13 @@ struct HostCallback final : CCallbackBase
     void Run(void* payload) override
     {
         if (!payload && m_iCallback != NewUrlLaunchParameters_t::k_iCallback) return;
+        if (m_iCallback == SteamNetConnectionStatusChangedCallback_t::k_iCallback)
+        {
+            const bool server = (m_nCallbackFlags & k_ECallbackFlagsGameServer) != 0;
+            if (!host.pendingHostShutdown && !(server && host.pendingServerShutdown))
+                sns::OnStatus(server, *static_cast<SteamNetConnectionStatusChangedCallback_t*>(payload));
+            return;
+        }
         if (m_nCallbackFlags & k_ECallbackFlagsGameServer) RunServer(payload);
         else if (m_iCallback == FavoritesListChanged_t::k_iCallback || m_iCallback == PersonaStateChange_t::k_iCallback)
             RunMatchmaking(payload);
@@ -264,8 +272,8 @@ struct HostCallback final : CCallbackBase
 template <class T> void Register(std::vector<std::unique_ptr<HostCallback>>& list, bool gameServer)
 {
     auto callback = std::make_unique<HostCallback>(T::k_iCallback, int(sizeof(T)), gameServer);
-    host.registerCallback(callback.get(), T::k_iCallback);
     list.push_back(std::move(callback));
+    host.registerCallback(list.back().get(), T::k_iCallback);
 }
 void Unregister(std::vector<std::unique_ptr<HostCallback>>& list)
 {
@@ -300,6 +308,7 @@ void RetireServerQueries()
 void ShutdownServer()
 {
     if (!host.server) return;
+    sns::Stop(true);
     DestroyPorts(true);
     Unregister(host.serverCallbacks);
     host.server        = nullptr;
@@ -315,6 +324,7 @@ void ShutdownHost()
 {
     if (!host.module) return;
     ShutdownServer();
+    sns::Stop(false);
     DestroyPorts(false);
     for (auto& list : host.serverLists)
         list->released = true;
@@ -446,6 +456,8 @@ SteamBridgeStatus SteamBridge_HostInit(const char* runtimePath, uint32_t initial
             Register<GameRichPresenceJoinRequested_t>(host.clientCallbacks, false);
             Register<FavoritesListChanged_t>(host.clientCallbacks, false);
             Register<PersonaStateChange_t>(host.clientCallbacks, false);
+            Register<SteamNetConnectionStatusChangedCallback_t>(host.clientCallbacks, false);
+            sns::Start(false, host.sockets, host.utils);
         }
         return SB_OK;
     }
@@ -662,6 +674,7 @@ SteamBridgeStatus SteamBridge_ServerInit(uint32_t serverIP, uint16_t gamePort, u
         Register<GSClientDeny_t>(host.serverCallbacks, true);
         Register<GSClientKick_t>(host.serverCallbacks, true);
         Register<SteamNetworkingFakeIPResult_t>(host.serverCallbacks, true);
+        Register<SteamNetConnectionStatusChangedCallback_t>(host.serverCallbacks, true);
     }
     catch (...)
     {
@@ -671,11 +684,13 @@ SteamBridgeStatus SteamBridge_ServerInit(uint32_t serverIP, uint16_t gamePort, u
     }
     host.server        = server;
     host.serverSockets = static_cast<ISteamNetworkingSockets*>(host.findServer(host.serverGetUser(), STEAMNETWORKINGSOCKETS_INTERFACE_VERSION));
+    auto serverUtils   = static_cast<ISteamNetworkingUtils*>(host.findServer(0, STEAMNETWORKINGUTILS_INTERFACE_VERSION));
     if (!host.utils)
     {
-        host.utils           = static_cast<ISteamNetworkingUtils*>(host.findServer(0, STEAMNETWORKINGUTILS_INTERFACE_VERSION));
+        host.utils           = serverUtils;
         host.utilsFromServer = host.utils != nullptr;
     }
+    sns::Start(true, host.serverSockets, serverUtils);
     return SB_OK;
 }
 void SteamBridge_ServerShutdown()
