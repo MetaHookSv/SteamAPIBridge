@@ -318,11 +318,15 @@ extern "C"
     enum
     {
         SB_SNS_INVALID_HANDLE = 0,
-        SB_SNS_DEBUG_BYTES    = 128
+        SB_SNS_DEBUG_BYTES    = 128,
+        // The text capacity SteamBridge_SNSAddressToString requires, including the NUL.
+        SB_SNS_ADDRESS_STRING_BYTES = 48
     };
-    // The int32 configuration keys SteamBridge_SNSSetConnectionConfigValue and
-    // SteamBridge_SNSSetListenSocketConfigValue accept, the values of Steam's
-    // ESteamNetworkingConfigValue.
+    // Configuration keys are values of Steam's ESteamNetworkingConfigValue.
+    typedef int32_t SteamBridgeSNSConfigKey;
+    typedef int32_t SteamBridgeSNSGlobalConfigKey;
+    // The int32 SteamBridgeSNSConfigKey values SteamBridge_SNSSetConnectionConfigValue and
+    // SteamBridge_SNSSetListenSocketConfigValue accept.
     enum
     {
         SB_SNS_CONFIG_SEND_BUFFER_SIZE      = 9,
@@ -334,6 +338,30 @@ extern "C"
         SB_SNS_CONFIG_RECV_BUFFER_SIZE      = 47,
         SB_SNS_CONFIG_RECV_BUFFER_MESSAGES  = 48,
         SB_SNS_CONFIG_RECV_MAX_MESSAGE_SIZE = 49
+    };
+    // The SteamBridgeSNSGlobalConfigKey values that simulate network conditions. Steam applies
+    // them to every connection of the process, and only globally. Percentages are 0 to 100,
+    // times are milliseconds.
+    enum
+    {
+        // Int32 values, for SteamBridge_SNSSetGlobalConfigValueInt32.
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND     = 4,
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_RECV     = 5,
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_TIME = 8,
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_TIME_MAX = 28,
+        // Float values, for SteamBridge_SNSSetGlobalConfigValueFloat.
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_SEND       = 2,
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_RECV       = 3,
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_SEND    = 6,
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_RECV    = 7,
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_SEND        = 26,
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_RECV        = 27,
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_AVG = 53,
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_MAX = 54,
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_PCT = 55,
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_AVG = 56,
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_MAX = 57,
+        SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_PCT = 58
     };
     typedef struct SteamBridgeSNSAddress
     {
@@ -418,8 +446,22 @@ extern "C"
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSReleaseMessages(const SteamBridgeSNSLease* leases, int32_t count);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionRealTimeStatus(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSRealTimeStatus* status);
     // Only the SB_SNS_CONFIG_* keys are accepted.
-    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetConnectionConfigValue(SteamBridgeSNSConnectionHandle connection, int32_t key, int32_t value);
-    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetListenSocketConfigValue(SteamBridgeSNSListenSocketHandle listenSocket, int32_t key, int32_t value);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetConnectionConfigValue(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSConfigKey key, int32_t value);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetListenSocketConfigValue(SteamBridgeSNSListenSocketHandle listenSocket, SteamBridgeSNSConfigKey key, int32_t value);
+    // Only the SB_SNS_GLOBAL_CONFIG_* keys of the function's value type are accepted. They need a
+    // running client or game server session. A session restart may reset them, so set them again
+    // after SteamBridge_HostInit or SteamBridge_ServerInit.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetGlobalConfigValueInt32(SteamBridgeSNSGlobalConfigKey key, int32_t value);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetGlobalConfigValueFloat(SteamBridgeSNSGlobalConfigKey key, float value);
+    // Copies Steam's multi-line connection statistics, NUL-terminated. Pass NULL and capacity 0
+    // to query only the required size (including NUL) in *bytes; text that does not fit is
+    // truncated and *bytes still receives the required size.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetDetailedConnectionStatus(SteamBridgeSNSConnectionHandle connection, char* text, uint32_t capacity, uint32_t* bytes);
+    // Names the connection in Steam's diagnostics.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetConnectionName(SteamBridgeSNSConnectionHandle connection, const char* name);
+    // Formats an address for logs, as [ipv6]:port or a.b.c.d:port for IPv4-mapped addresses.
+    // capacity must be at least SB_SNS_ADDRESS_STRING_BYTES. Needs a running session.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSAddressToString(const SteamBridgeSNSAddress* address, uint32_t withPort, char* text, uint32_t capacity);
     // Creates two connected endpoints in one session for local testing.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCreateSocketPair(uint32_t gameServer, SteamBridgeSNSConnectionHandle* first, SteamBridgeSNSConnectionHandle* second);
 

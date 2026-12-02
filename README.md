@@ -159,12 +159,27 @@ behavior of shutting down an active server first.
 `SNSSetConnectionConfigValue` and `SNSSetListenSocketConfigValue` accept integer values
 for SendBufferSize, RecvBufferSize, RecvBufferMessages, RecvMaxMessageSize, SendRateMin,
 SendRateMax, TimeoutInitial, TimeoutConnected and NagleTime. Other keys, including
-IP_AllowWithoutAuth and callback settings, return `SB_INVALID_ARGUMENT`.
+IP_AllowWithoutAuth, callback settings and the FakePacket* settings, return
+`SB_INVALID_ARGUMENT`.
+
+Network condition simulation is global in Steam, so `SNSSetGlobalConfigValueInt32` and
+`SNSSetGlobalConfigValueFloat` take no handle and apply to every connection of the process.
+They accept only the `SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_*` keys of their value type: the
+Lag, Reorder_Time and Dup_TimeMax keys are Int32, the Loss, Reorder, Dup and Jitter
+percentages and times are Float. They need a running client or game server session; set
+them again after a session restarts.
+
+For diagnostics, `SNSSetConnectionName` names a connection in Steam's output and
+`SNSGetDetailedConnectionStatus` copies Steam's multi-line statistics with the same sizing
+rules as `UserGetLaunchCommandLine`. `SNSAddressToString` formats a
+`SteamBridgeSNSAddress` through Steam into a buffer of at least
+`SB_SNS_ADDRESS_STRING_BYTES`; it also needs a running session. Resolving host names is
+left to the caller.
 
 A handle that is unknown, of another kind, closed, or from a session that shut down
 returns `SB_INVALID_ARGUMENT`, as does an unknown `gameServer` value. Creating in a
-session that is not running, or configuring without the networking utilities, returns
-`SB_UNAVAILABLE`.
+session that is not running, or configuring or formatting without the networking
+utilities, returns `SB_UNAVAILABLE`.
 
 ## Build and install
 
@@ -216,8 +231,8 @@ exports, exact-version availability and retry, SteamID/screenshots, cookie/certi
 forwarding, stream events, context isolation, cancellation and reentrant destruction.
 `SteamBridge.SteamNetworkingSockets` exercises IPv4-mapped and IPv6 connections
 between mock client and server sessions, callback routing, bidirectional batched
-delivery, lease lifetime, send failures, configuration, status fields and session
-restart. Fixtures never initialize the real Steam client or make network requests.
+delivery, lease lifetime, send failures, configuration, global network simulation
+settings, diagnostics text, address formatting, status fields and session restart. Fixtures never initialize the real Steam client or make network requests.
 
 Two manual tools are built but not run by CTest. `SteamBridgeLoadSmoke` (Windows)
 accepts real Steam DLL and consumer DLL paths for loader-only checks.

@@ -30,7 +30,8 @@ struct MockHostForwardedData
     int      messagesReleased;
     int      fakeIPPorts;
     int      debugLevel;
-    int      snsFlags, snsKey, snsValue, snsScope;
+    int      snsFlags, snsKey, snsValue, snsScope, snsType;
+    float    snsFloatValue;
     int      connectionsAtListenerClose, listenersAtGroupDestroy, handlesAtSNSUnregister;
     bool     snsLinger;
     // Server list requests (the SB_SERVER_LIST_* kind), their first filter and the calls made on them.
