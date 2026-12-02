@@ -15,13 +15,27 @@ static_assert(sizeof(SteamBridgeSNSMessage) == 48 && offsetof(SteamBridgeSNSMess
               offsetof(SteamBridgeSNSMessage, reserved) == 44);
 static_assert(sizeof(SteamBridgeSNSRealTimeStatus) == 40 && offsetof(SteamBridgeSNSRealTimeStatus, sendRate) == 24);
 static_assert(SB_SNS_DEBUG_BYTES == k_cchSteamNetworkingMaxConnectionCloseReason);
-// The public configuration keys are Steam's values, passed through unchanged.
+// The public sizes and configuration keys are Steam's values, passed through unchanged.
 constexpr bool SameValue(int bridge, int steam) { return bridge == steam; }
+static_assert(SameValue(SB_SNS_ADDRESS_STRING_BYTES, SteamNetworkingIPAddr::k_cchMaxString));
 static_assert(SameValue(SB_SNS_CONFIG_SEND_BUFFER_SIZE, k_ESteamNetworkingConfig_SendBufferSize) && SameValue(SB_SNS_CONFIG_SEND_RATE_MIN, k_ESteamNetworkingConfig_SendRateMin) &&
               SameValue(SB_SNS_CONFIG_SEND_RATE_MAX, k_ESteamNetworkingConfig_SendRateMax) && SameValue(SB_SNS_CONFIG_NAGLE_TIME, k_ESteamNetworkingConfig_NagleTime) &&
               SameValue(SB_SNS_CONFIG_TIMEOUT_INITIAL, k_ESteamNetworkingConfig_TimeoutInitial) && SameValue(SB_SNS_CONFIG_TIMEOUT_CONNECTED, k_ESteamNetworkingConfig_TimeoutConnected) &&
               SameValue(SB_SNS_CONFIG_RECV_BUFFER_SIZE, k_ESteamNetworkingConfig_RecvBufferSize) && SameValue(SB_SNS_CONFIG_RECV_BUFFER_MESSAGES, k_ESteamNetworkingConfig_RecvBufferMessages) &&
               SameValue(SB_SNS_CONFIG_RECV_MAX_MESSAGE_SIZE, k_ESteamNetworkingConfig_RecvMaxMessageSize));
+static_assert(SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, k_ESteamNetworkingConfig_FakePacketLag_Send) && SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_RECV, k_ESteamNetworkingConfig_FakePacketLag_Recv) &&
+              SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_TIME, k_ESteamNetworkingConfig_FakePacketReorder_Time) &&
+              SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_TIME_MAX, k_ESteamNetworkingConfig_FakePacketDup_TimeMax) &&
+              SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_SEND, k_ESteamNetworkingConfig_FakePacketLoss_Send) && SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_RECV, k_ESteamNetworkingConfig_FakePacketLoss_Recv) &&
+              SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_SEND, k_ESteamNetworkingConfig_FakePacketReorder_Send) &&
+              SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_RECV, k_ESteamNetworkingConfig_FakePacketReorder_Recv) &&
+              SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_SEND, k_ESteamNetworkingConfig_FakePacketDup_Send) && SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_RECV, k_ESteamNetworkingConfig_FakePacketDup_Recv) &&
+              SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_AVG, k_ESteamNetworkingConfig_FakePacketJitter_Send_Avg) &&
+              SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_MAX, k_ESteamNetworkingConfig_FakePacketJitter_Send_Max) &&
+              SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_PCT, k_ESteamNetworkingConfig_FakePacketJitter_Send_Pct) &&
+              SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_AVG, k_ESteamNetworkingConfig_FakePacketJitter_Recv_Avg) &&
+              SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_MAX, k_ESteamNetworkingConfig_FakePacketJitter_Recv_Max) &&
+              SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_PCT, k_ESteamNetworkingConfig_FakePacketJitter_Recv_Pct));
 
 namespace
 {
@@ -138,6 +152,14 @@ template <class F> SteamBridgeStatus WithHandle(HandleTable Session::* table, ui
     }
     return SB_INVALID_ARGUMENT;
 }
+// The networking utilities of the client, or of the game server when no client runs. Steam
+// keeps one global configuration for the process, so either session can set it.
+ISteamNetworkingUtils* AnyUtils()
+{
+    for (const Session& session : sessions)
+        if (session.utils) return session.utils;
+    return nullptr;
+}
 template <class F> SteamBridgeStatus WithConnection(SteamBridgeSNSConnectionHandle connection, F fn) { return WithHandle(&Session::connections, connection, fn); }
 template <class F> SteamBridgeStatus WithListener(SteamBridgeSNSListenSocketHandle listener, F fn) { return WithHandle(&Session::listeners, listener, fn); }
 template <class F> SteamBridgeStatus WithPollGroup(SteamBridgeSNSPollGroupHandle group, F fn) { return WithHandle(&Session::pollGroups, group, fn); }
@@ -171,7 +193,7 @@ SteamBridgeSNSConnectionInfo ToPublic(const Session& session, const SteamNetConn
 // Closes a connection the caller never saw or no longer owns, without a reason or linger.
 void CloseUnowned(Session& session, uint32_t native) { session.sockets->CloseConnection(native, 0, nullptr, false); }
 
-bool IsAllowedConfigKey(int32_t key)
+bool IsAllowedConfigKey(SteamBridgeSNSConfigKey key)
 {
     switch (key)
     {
@@ -188,11 +210,44 @@ bool IsAllowedConfigKey(int32_t key)
     }
 }
 // Sets an allowed int32 key on a connection or listen socket of the session.
-SteamBridgeStatus SetConfigValue(Session& session, ESteamNetworkingConfigScope scope, uint32_t native, int32_t key, int32_t value)
+SteamBridgeStatus SetConfigValue(Session& session, ESteamNetworkingConfigScope scope, uint32_t native, SteamBridgeSNSConfigKey key, int32_t value)
 {
     if (!session.utils) return SB_UNAVAILABLE;
     const bool done = session.utils->SetConfigValue(ESteamNetworkingConfigValue(key), scope, intptr_t(native), k_ESteamNetworkingConfig_Int32, &value);
     return done ? SB_OK : SB_FAILED;
+}
+
+// Whether key is a global key that simulates network conditions and takes values of type.
+bool IsAllowedGlobalConfigKey(SteamBridgeSNSGlobalConfigKey key, ESteamNetworkingConfigDataType type)
+{
+    switch (key)
+    {
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND:
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_RECV:
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_TIME:
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_TIME_MAX: return type == k_ESteamNetworkingConfig_Int32;
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_SEND:
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_RECV:
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_SEND:
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_RECV:
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_SEND:
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_RECV:
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_AVG:
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_MAX:
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_PCT:
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_AVG:
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_MAX:
+        case SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_PCT: return type == k_ESteamNetworkingConfig_Float;
+        default: return false;
+    }
+}
+// Sets an allowed global key; value points to a value of type.
+SteamBridgeStatus SetGlobalConfigValue(SteamBridgeSNSGlobalConfigKey key, ESteamNetworkingConfigDataType type, const void* value)
+{
+    if (!IsAllowedGlobalConfigKey(key, type)) return SB_INVALID_ARGUMENT;
+    ISteamNetworkingUtils* utils = AnyUtils();
+    if (!utils) return SB_UNAVAILABLE;
+    return utils->SetConfigValue(ESteamNetworkingConfigValue(key), k_ESteamNetworkingConfig_Global, 0, type, value) ? SB_OK : SB_FAILED;
 }
 
 // Gives an incoming connection a public handle. Only a live connection that is just arriving
@@ -506,7 +561,7 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionRealTimeStatus(St
     });
 }
 
-SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetConnectionConfigValue(SteamBridgeSNSConnectionHandle connection, int32_t key, int32_t value)
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetConnectionConfigValue(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSConfigKey key, int32_t value)
 {
     if (!IsAllowedConfigKey(key)) return SB_INVALID_ARGUMENT;
     return WithConnection(connection, [&](Session& session, uint32_t native) {
@@ -514,12 +569,58 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetConnectionConfigValue(Steam
     });
 }
 
-SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetListenSocketConfigValue(SteamBridgeSNSListenSocketHandle listenSocket, int32_t key, int32_t value)
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetListenSocketConfigValue(SteamBridgeSNSListenSocketHandle listenSocket, SteamBridgeSNSConfigKey key, int32_t value)
 {
     if (!IsAllowedConfigKey(key)) return SB_INVALID_ARGUMENT;
     return WithListener(listenSocket, [&](Session& session, uint32_t native) {
         return SetConfigValue(session, k_ESteamNetworkingConfig_ListenSocket, native, key, value);
     });
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetGlobalConfigValueInt32(SteamBridgeSNSGlobalConfigKey key, int32_t value)
+{
+    return SetGlobalConfigValue(key, k_ESteamNetworkingConfig_Int32, &value);
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetGlobalConfigValueFloat(SteamBridgeSNSGlobalConfigKey key, float value)
+{
+    return SetGlobalConfigValue(key, k_ESteamNetworkingConfig_Float, &value);
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetDetailedConnectionStatus(SteamBridgeSNSConnectionHandle connection, char* text, uint32_t capacity, uint32_t* bytes)
+{
+    if (!bytes) return SB_INVALID_ARGUMENT;
+    *bytes = 0;
+    if (capacity > uint32_t(INT32_MAX) || (capacity && !text)) return SB_INVALID_ARGUMENT;
+    if (capacity) text[0] = 0;
+    return WithConnection(connection, [&](Session& session, uint32_t native) {
+        // -1 is an unknown connection, 0 a complete copy, and more the size the text needs.
+        const int needed = session.sockets->GetDetailedConnectionStatus(native, capacity ? text : nullptr, int(capacity));
+        if (needed < 0) return SB_FAILED;
+        if (capacity) text[capacity - 1] = 0;
+        *bytes = needed ? uint32_t(needed) : uint32_t(std::strlen(text) + 1);
+        return SB_OK;
+    });
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetConnectionName(SteamBridgeSNSConnectionHandle connection, const char* name)
+{
+    if (!name) return SB_INVALID_ARGUMENT;
+    return WithConnection(connection, [&](Session& session, uint32_t native) {
+        session.sockets->SetConnectionName(native, name);
+        return SB_OK;
+    });
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSAddressToString(const SteamBridgeSNSAddress* address, uint32_t withPort, char* text, uint32_t capacity)
+{
+    if (!text || capacity < SB_SNS_ADDRESS_STRING_BYTES) return SB_INVALID_ARGUMENT;
+    text[0] = 0;
+    if (!address) return SB_INVALID_ARGUMENT;
+    ISteamNetworkingUtils* utils = AnyUtils();
+    if (!utils) return SB_UNAVAILABLE;
+    utils->SteamNetworkingIPAddr_ToString(ToNative(*address), text, capacity, withPort != 0);
+    return SB_OK;
 }
 
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCreateSocketPair(uint32_t gameServer, SteamBridgeSNSConnectionHandle* first, SteamBridgeSNSConnectionHandle* second)

@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <string>
 #include <vector>
 
 namespace
@@ -357,6 +358,7 @@ struct Endpoint
     SteamNetConnectionInfo_t info{};
     HSteamNetPollGroup       group{};
     int64                    userData{-1}, nextNumber{};
+    std::string              name;
 };
 class NetworkingSockets final : public StubNetworkingSockets
 {
@@ -494,6 +496,25 @@ public:
         *info = connections.at(id).info;
         return true;
     }
+    void SetConnectionName(HSteamNetConnection id, const char* name) override
+    {
+        if (connections.count(id)) connections.at(id).name = name;
+    }
+    // Steam's contract: -1 for an unknown connection, 0 when the text fit, otherwise the size
+    // the text needs after copying what fits.
+    int GetDetailedConnectionStatus(HSteamNetConnection id, char* text, int capacity) override
+    {
+        if (!connections.count(id)) return -1;
+        const std::string status = "Connection '" + connections.at(id).name + "'\nPing: 17ms\n";
+        if (text && capacity > int(status.size()))
+        {
+            std::memcpy(text, status.c_str(), status.size() + 1);
+            return 0;
+        }
+        // Truncated text is not terminated, the worst case the contract allows.
+        if (text && capacity > 0) std::memcpy(text, status.data(), size_t(capacity));
+        return int(status.size()) + 1;
+    }
     EResult GetConnectionRealTimeStatus(HSteamNetConnection id, SteamNetConnectionRealTimeStatus_t* rt, int lanes, SteamNetConnectionRealTimeLaneStatus_t* lane) override
     {
         if (!connections.count(id) || lanes || lane) return k_EResultInvalidParam;
@@ -572,6 +593,17 @@ public:
     NetworkingSockets& sockets;
     bool               SetConfigValue(ESteamNetworkingConfigValue key, ESteamNetworkingConfigScope scope, intptr_t object, ESteamNetworkingConfigDataType type, const void* value) override
     {
+        if (scope == k_ESteamNetworkingConfig_Global)
+        {
+            if (object || (type != k_ESteamNetworkingConfig_Int32 && type != k_ESteamNetworkingConfig_Float)) return false;
+            forwarded.snsKey   = key;
+            forwarded.snsScope = scope;
+            forwarded.snsType  = type;
+            if (type == k_ESteamNetworkingConfig_Float) forwarded.snsFloatValue = *static_cast<const float*>(value);
+            else
+                forwarded.snsValue = *static_cast<const int32_t*>(value);
+            return true;
+        }
         if (type != k_ESteamNetworkingConfig_Int32) return false;
         if (scope == k_ESteamNetworkingConfig_Connection && !sockets.connections.count(uint32_t(object))) return false;
         if (scope == k_ESteamNetworkingConfig_ListenSocket && !sockets.listeners.count(uint32_t(object))) return false;
@@ -586,10 +618,24 @@ public:
         debugOutput          = function;
     }
     ESteamNetworkingFakeIPType GetIPv4FakeIPType(uint32 ip) override { return (ip >> 16) == 0xa9fe ? k_ESteamNetworkingFakeIPType_GlobalIPv4 : k_ESteamNetworkingFakeIPType_NotFake; }
-    void                       SteamNetworkingIPAddr_ToString(const SteamNetworkingIPAddr& address, char* text, size_t size, bool) override
+    // IPv6 groups are printed in full, without Steam's zero compression.
+    void SteamNetworkingIPAddr_ToString(const SteamNetworkingIPAddr& address, char* text, size_t size, bool withPort) override
     {
-        uint32 ip = address.GetIPv4();
-        std::snprintf(text, size, "%u.%u.%u.%u:%u", ip >> 24, (ip >> 16) & 0xff, (ip >> 8) & 0xff, ip & 0xff, unsigned(address.m_port));
+        char host[48]{};
+        if (address.IsIPv4())
+        {
+            uint32 ip = address.GetIPv4();
+            std::snprintf(host, sizeof(host), "%u.%u.%u.%u", ip >> 24, (ip >> 16) & 0xff, (ip >> 8) & 0xff, ip & 0xff);
+        }
+        else
+        {
+            const uint8* b = address.m_ipv6;
+            std::snprintf(host, sizeof(host), "[%x:%x:%x:%x:%x:%x:%x:%x]", b[0] << 8 | b[1], b[2] << 8 | b[3], b[4] << 8 | b[5], b[6] << 8 | b[7], b[8] << 8 | b[9],
+                          b[10] << 8 | b[11], b[12] << 8 | b[13], b[14] << 8 | b[15]);
+        }
+        if (withPort) std::snprintf(text, size, "%s:%u", host, unsigned(address.m_port));
+        else
+            std::snprintf(text, size, "%s", host);
     }
     void SteamNetworkingIdentity_ToString(const SteamNetworkingIdentity& identity, char* text, size_t size) override { std::snprintf(text, size, "steamid:%llu", static_cast<unsigned long long>(identity.GetSteamID64())); }
 } utils(clientSockets), serverUtils(serverSockets);

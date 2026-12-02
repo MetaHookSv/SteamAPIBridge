@@ -127,10 +127,71 @@ struct Scenario
     // Leases each side keeps after Exchange; they outlive the session shutdowns below.
     SteamBridgeSNSLease clientLease{}, serverLease{};
 };
-void StartSessions(const char* runtime, Scenario& s)
+void CheckGlobalConfig(const Fixture& f)
+{
+    const auto global = int(k_ESteamNetworkingConfig_Global);
+    for (int key : {SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_RECV, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_TIME,
+                    SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_TIME_MAX})
+    {
+        assert(SB_OK == SteamBridge_SNSSetGlobalConfigValueInt32(key, 250));
+        assert(key == f.forwarded()->snsKey && global == f.forwarded()->snsScope && k_ESteamNetworkingConfig_Int32 == f.forwarded()->snsType);
+        assert(250 == f.forwarded()->snsValue);
+        assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetGlobalConfigValueFloat(key, 1.0f));
+    }
+    for (int key : {SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_SEND, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_RECV, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_SEND,
+                    SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_RECV, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_SEND, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_RECV,
+                    SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_AVG, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_MAX, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_PCT,
+                    SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_AVG, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_MAX, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_PCT})
+    {
+        assert(SB_OK == SteamBridge_SNSSetGlobalConfigValueFloat(key, 12.5f));
+        assert(key == f.forwarded()->snsKey && global == f.forwarded()->snsScope && k_ESteamNetworkingConfig_Float == f.forwarded()->snsType);
+        assert(12.5f == f.forwarded()->snsFloatValue);
+        assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetGlobalConfigValueInt32(key, 1));
+    }
+    // Connection settings are not global settings.
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetGlobalConfigValueInt32(SB_SNS_CONFIG_SEND_BUFFER_SIZE, 1));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetGlobalConfigValueFloat(SB_SNS_CONFIG_SEND_BUFFER_SIZE, 1.0f));
+}
+void CheckDetailedStatus(const Scenario& s)
+{
+    const char expected[] = "Connection 'server in'\nPing: 17ms\n";
+    assert(SB_OK == SteamBridge_SNSSetConnectionName(s.in, "server in"));
+    uint32_t bytes{};
+    assert(SB_OK == SteamBridge_SNSGetDetailedConnectionStatus(s.in, nullptr, 0, &bytes) && sizeof(expected) == bytes);
+    char text[64];
+    assert(SB_OK == SteamBridge_SNSGetDetailedConnectionStatus(s.in, text, 11, &bytes) && sizeof(expected) == bytes);
+    assert(0 == std::strcmp("Connection", text));
+    assert(SB_OK == SteamBridge_SNSGetDetailedConnectionStatus(s.in, text, sizeof(text), &bytes) && sizeof(expected) == bytes);
+    assert(0 == std::strcmp(expected, text));
+
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetConnectionName(s.in, nullptr));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetConnectionName(s.listen, "listener"));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetDetailedConnectionStatus(s.listen, text, sizeof(text), &bytes) && 0 == bytes && 0 == text[0]);
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetDetailedConnectionStatus(s.in, nullptr, 4, &bytes));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetDetailedConnectionStatus(s.in, text, sizeof(text), nullptr));
+}
+void CheckAddressText(const SteamBridgeSNSAddress& ip, const char* withPort, const char* withoutPort)
+{
+    char text[SB_SNS_ADDRESS_STRING_BYTES];
+    assert(SB_OK == SteamBridge_SNSAddressToString(&ip, 1, text, sizeof(text)) && 0 == std::strcmp(withPort, text));
+    assert(SB_OK == SteamBridge_SNSAddressToString(&ip, 0, text, sizeof(text)) && 0 == std::strcmp(withoutPort, text));
+    // A buffer that could truncate an address is refused.
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSAddressToString(&ip, 1, text, sizeof(text) - 1));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSAddressToString(nullptr, 1, text, sizeof(text)) && 0 == text[0]);
+}
+// Without a running session there are no networking utilities to forward to.
+void CheckUnavailableDiagnostics(const SteamBridgeSNSAddress& ip)
+{
+    char text[SB_SNS_ADDRESS_STRING_BYTES];
+    assert(SB_UNAVAILABLE == SteamBridge_SNSSetGlobalConfigValueInt32(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, 1));
+    assert(SB_UNAVAILABLE == SteamBridge_SNSSetGlobalConfigValueFloat(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_SEND, 1.0f));
+    assert(SB_UNAVAILABLE == SteamBridge_SNSAddressToString(&ip, 1, text, sizeof(text)));
+}
+void StartSessions(const char* runtime, Scenario& s, const SteamBridgeSNSAddress& ip)
 {
     SteamBridgeSNSPollGroupHandle group{};
     assert(SB_UNAVAILABLE == SteamBridge_SNSCreatePollGroup(Client, &group));
+    CheckUnavailableDiagnostics(ip);
     assert(SB_OK == SteamBridge_HostInit(runtime, 1));
     assert(SB_UNAVAILABLE == SteamBridge_SNSCreatePollGroup(Server, &group));
     assert(SB_OK == SteamBridge_ServerInit(0, 27015, 27016, SB_SERVER_MODE_SECURE, "1"));
@@ -274,12 +335,15 @@ void Restart(const Fixture& f, const char* runtime, Scenario& s, const SteamBrid
     SteamBridge_HostShutdown();
     assert(0 == f.stat(MOCK_SNS_HANDLES) && 0 == f.stat(MOCK_SNS_MESSAGES) && 0 == f.stat(MOCK_HOST_CALLBACKS));
 }
-void Run(const Fixture& f, const char* runtime, const SteamBridgeSNSAddress& ip, bool closeListener)
+void Run(const Fixture& f, const char* runtime, const SteamBridgeSNSAddress& ip, const char* ipText, const char* hostText, bool closeListener)
 {
     Scenario s;
-    StartSessions(runtime, s);
+    StartSessions(runtime, s, ip);
     Connect(s, ip);
     CheckQueries(f, s, ip);
+    CheckGlobalConfig(f);
+    CheckDetailedStatus(s);
+    CheckAddressText(ip, ipText, hostText);
     Exchange(f, s.out, s.in, s.group, s.clientLease, s.serverLease);
     if (closeListener) CloseListener(s);
     else
@@ -298,7 +362,7 @@ int main(int argc, char** argv)
     assert(f.stat && f.forwarded && f.sendResult);
     SteamBridgeSNSAddress ipv4{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1}, 27015};
     SteamBridgeSNSAddress ipv6{{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 27016};
-    Run(f, argv[1], ipv4, false);
-    Run(f, argv[1], ipv6, true);
+    Run(f, argv[1], ipv4, "192.0.2.1:27015", "192.0.2.1", false);
+    Run(f, argv[1], ipv6, "[2001:db8:0:0:0:0:0:1]:27016", "[2001:db8:0:0:0:0:0:1]", true);
     platform::UnloadRuntime(module);
 }
