@@ -129,9 +129,10 @@ struct HostCallback final : CCallbackBase
         if (!payload && m_iCallback != NewUrlLaunchParameters_t::k_iCallback) return;
         if (m_iCallback == SteamNetConnectionStatusChangedCallback_t::k_iCallback)
         {
-            const bool server = (m_nCallbackFlags & k_ECallbackFlagsGameServer) != 0;
-            if (!host.pendingHostShutdown && !(server && host.pendingServerShutdown))
-                sns::OnStatus(server, *static_cast<SteamNetConnectionStatusChangedCallback_t*>(payload));
+            // A session whose shutdown is pending no longer adopts or reports connections.
+            const bool gameServer   = (m_nCallbackFlags & k_ECallbackFlagsGameServer) != 0;
+            const bool shuttingDown = host.pendingHostShutdown || (gameServer && host.pendingServerShutdown);
+            if (!shuttingDown) sns::OnConnectionStatusChanged(gameServer, *static_cast<SteamNetConnectionStatusChangedCallback_t*>(payload));
             return;
         }
         if (m_nCallbackFlags & k_ECallbackFlagsGameServer) RunServer(payload);
@@ -308,7 +309,7 @@ void RetireServerQueries()
 void ShutdownServer()
 {
     if (!host.server) return;
-    sns::Stop(true);
+    sns::StopSession(true);
     DestroyPorts(true);
     Unregister(host.serverCallbacks);
     host.server        = nullptr;
@@ -324,7 +325,7 @@ void ShutdownHost()
 {
     if (!host.module) return;
     ShutdownServer();
-    sns::Stop(false);
+    sns::StopSession(false);
     DestroyPorts(false);
     for (auto& list : host.serverLists)
         list->released = true;
@@ -457,7 +458,7 @@ SteamBridgeStatus SteamBridge_HostInit(const char* runtimePath, uint32_t initial
             Register<FavoritesListChanged_t>(host.clientCallbacks, false);
             Register<PersonaStateChange_t>(host.clientCallbacks, false);
             Register<SteamNetConnectionStatusChangedCallback_t>(host.clientCallbacks, false);
-            sns::Start(false, host.sockets, host.utils);
+            sns::StartSession(false, host.sockets, host.utils);
         }
         return SB_OK;
     }
@@ -690,7 +691,7 @@ SteamBridgeStatus SteamBridge_ServerInit(uint32_t serverIP, uint16_t gamePort, u
         host.utils           = serverUtils;
         host.utilsFromServer = host.utils != nullptr;
     }
-    sns::Start(true, host.serverSockets, serverUtils);
+    sns::StartSession(true, host.serverSockets, serverUtils);
     return SB_OK;
 }
 void SteamBridge_ServerShutdown()
