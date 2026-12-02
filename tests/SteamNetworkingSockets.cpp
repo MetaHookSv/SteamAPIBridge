@@ -1,0 +1,304 @@
+#include "MockHost.h"
+#include "Platform.h"
+#include <SteamAPIBridge.h>
+#include <steam/steam_api.h>
+#include <cassert>
+#include <cstring>
+#include <vector>
+
+namespace
+{
+constexpr uint32_t Client = 0, Server = 1;
+constexpr int64_t  UserData = INT64_C(0x123456789);
+using StatFn                = int(S_CALLTYPE*)(int);
+using ForwardedFn           = const MockHostForwardedData*(S_CALLTYPE*)();
+using SendResultFn          = void(S_CALLTYPE*)(int);
+struct Fixture
+{
+    StatFn       stat;
+    ForwardedFn  forwarded;
+    SendResultFn sendResult;
+};
+struct Events
+{
+    SteamBridgeSNSEvent last{};
+    unsigned            count{};
+};
+void STEAMBRIDGE_CALL Record(void* user, const SteamBridgeSNSEvent* event)
+{
+    auto& events = *static_cast<Events*>(user);
+    events.last  = *event;
+    ++events.count;
+}
+void CheckAddress(const SteamBridgeSNSAddress& expected, const SteamBridgeSNSAddress& actual)
+{
+    assert(0 == std::memcmp(expected.ipv6, actual.ipv6, sizeof(expected.ipv6)));
+    assert(expected.port == actual.port);
+}
+void CheckForwardedConfig(const Fixture& f, int key, ESteamNetworkingConfigScope scope)
+{
+    assert(key == f.forwarded()->snsKey && int(scope) == f.forwarded()->snsScope && 4096 == f.forwarded()->snsValue);
+}
+void CheckConfig(const Fixture& f, SteamBridgeSNSListenSocketHandle listenSocket, SteamBridgeSNSConnectionHandle connection)
+{
+    for (int key : {SB_SNS_CONFIG_SEND_BUFFER_SIZE, SB_SNS_CONFIG_RECV_BUFFER_SIZE,
+                    SB_SNS_CONFIG_RECV_BUFFER_MESSAGES, SB_SNS_CONFIG_RECV_MAX_MESSAGE_SIZE,
+                    SB_SNS_CONFIG_SEND_RATE_MIN, SB_SNS_CONFIG_SEND_RATE_MAX, SB_SNS_CONFIG_TIMEOUT_INITIAL,
+                    SB_SNS_CONFIG_TIMEOUT_CONNECTED, SB_SNS_CONFIG_NAGLE_TIME})
+    {
+        assert(SB_OK == SteamBridge_SNSSetConnectionConfigValue(connection, key, 4096));
+        CheckForwardedConfig(f, key, k_ESteamNetworkingConfig_Connection);
+        assert(SB_OK == SteamBridge_SNSSetListenSocketConfigValue(listenSocket, key, 4096));
+        CheckForwardedConfig(f, key, k_ESteamNetworkingConfig_ListenSocket);
+    }
+    for (auto key : {k_ESteamNetworkingConfig_IP_AllowWithoutAuth, k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged, k_ESteamNetworkingConfig_FakePacketLoss_Send})
+    {
+        assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetConnectionConfigValue(connection, key, 1));
+        assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetListenSocketConfigValue(listenSocket, key, 1));
+    }
+    // Each function takes only its own kind of handle.
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetListenSocketConfigValue(connection, SB_SNS_CONFIG_SEND_RATE_MIN, 1));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetConnectionConfigValue(listenSocket, SB_SNS_CONFIG_SEND_RATE_MIN, 1));
+}
+void Send(SteamBridgeSNSConnectionHandle connection, const std::vector<char>& data, int flags, int64_t expected)
+{
+    int32_t result{};
+    int64_t number{};
+    assert(SB_OK == SteamBridge_SNSSendMessageToConnection(connection, data.data(), uint32_t(data.size()), flags, &result, &number));
+    assert(k_EResultOK == result && expected == number);
+}
+void Exchange(const Fixture& f, SteamBridgeSNSConnectionHandle out, SteamBridgeSNSConnectionHandle in, SteamBridgeSNSPollGroupHandle group, SteamBridgeSNSLease& clientLease, SteamBridgeSNSLease& serverLease)
+{
+    std::vector<char> data(128 * 1024, 's');
+    data.back() = '!';
+    for (auto error : {k_EResultLimitExceeded, k_EResultInvalidState})
+    {
+        f.sendResult(error);
+        int32_t result{};
+        int64_t number{};
+        assert(SB_FAILED == SteamBridge_SNSSendMessageToConnection(out, data.data(), 1, 0, &result, &number));
+        assert(error == result);
+    }
+    f.sendResult(k_EResultOK);
+    int reliable   = k_nSteamNetworkingSend_ReliableNoNagle;
+    int unreliable = k_nSteamNetworkingSend_UnreliableNoDelay;
+    Send(out, data, reliable, 1);
+    assert(reliable == f.forwarded()->snsFlags);
+    Send(out, data, unreliable, 2);
+    assert(unreliable == f.forwarded()->snsFlags);
+    Send(in, data, unreliable, 1);
+    Send(in, data, reliable, 2);
+    SteamBridgeSNSMessage batch[2]{};
+    int32_t               count{};
+    for (auto role : {Server, Client})
+    {
+        auto status = role == Server ? SteamBridge_SNSReceiveMessagesOnPollGroup(group, batch, 2, &count) :
+                                       SteamBridge_SNSReceiveMessagesOnConnection(out, batch, 2, &count);
+        assert(SB_OK == status && 2 == count);
+        for (int i = 0; i < count; ++i)
+        {
+            const auto& msg        = batch[i];
+            bool        isReliable = (role == Server) == (i == 0);
+            assert((isReliable ? k_nSteamNetworkingSend_Reliable : 0) == msg.flags);
+            assert((role == Server ? in : out) == msg.connection && UserData == msg.userData);
+            assert(i + 1 == msg.messageNumber && data.size() == msg.bytes);
+            assert(0 == std::memcmp(data.data(), msg.data, msg.bytes));
+        }
+        // A lease that was never issued fails the whole list, and nothing is released.
+        const SteamBridgeSNSLease forged[] = {batch[0].lease, batch[1].lease + 2000, 0};
+        assert(SB_INVALID_ARGUMENT == SteamBridge_SNSReleaseMessages(forged, 2));
+        assert(SB_INVALID_ARGUMENT == SteamBridge_SNSReleaseMessages(forged + 2, 1));
+        assert((role == Server ? 4 : 3) == f.stat(MOCK_SNS_MESSAGES));
+        assert(SB_OK == SteamBridge_SNSReleaseMessages(&batch[0].lease, 1));
+        assert(SB_OK == SteamBridge_SNSReleaseMessages(&batch[0].lease, 1));
+        (role == Server ? serverLease : clientLease) = batch[1].lease;
+    }
+    assert(2 == f.stat(MOCK_SNS_MESSAGES));
+}
+// The handles and events of one client-to-server connection through an IP listener.
+struct Scenario
+{
+    Events                           client{}, server{};
+    SteamBridgeSNSListenSocketHandle listen{};
+    SteamBridgeSNSConnectionHandle   out{}, in{};
+    SteamBridgeSNSPollGroupHandle    group{};
+    // A client socket pair that survives the server shutdown, but not the host restart.
+    SteamBridgeSNSConnectionHandle pair{};
+    // Leases each side keeps after Exchange; they outlive the session shutdowns below.
+    SteamBridgeSNSLease clientLease{}, serverLease{};
+};
+void StartSessions(const char* runtime, Scenario& s)
+{
+    SteamBridgeSNSPollGroupHandle group{};
+    assert(SB_UNAVAILABLE == SteamBridge_SNSCreatePollGroup(Client, &group));
+    assert(SB_OK == SteamBridge_HostInit(runtime, 1));
+    assert(SB_UNAVAILABLE == SteamBridge_SNSCreatePollGroup(Server, &group));
+    assert(SB_OK == SteamBridge_ServerInit(0, 27015, 27016, SB_SERVER_MODE_SECURE, "1"));
+    assert(SB_OK == SteamBridge_SNSSetCallback(Client, Record, &s.client));
+    assert(SB_OK == SteamBridge_SNSSetCallback(Server, Record, &s.server));
+}
+// The client connects, the server adopts the incoming connection from its Connecting event,
+// accepts it and adds it to a poll group.
+void Connect(Scenario& s, const SteamBridgeSNSAddress& ip)
+{
+    assert(SB_OK == SteamBridge_SNSCreateListenSocketIP(Server, &ip, &s.listen));
+    SteamBridgeSNSAddress local{};
+    assert(SB_OK == SteamBridge_SNSGetListenSocketAddress(s.listen, &local));
+    CheckAddress(ip, local);
+    SteamBridgeSNSConnectionHandle serverOut{};
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSConnectByIPAddress(Server, &ip, &serverOut));
+    assert(SB_OK == SteamBridge_SNSConnectByIPAddress(Client, &ip, &s.out));
+
+    SteamBridge_HostRunCallbacks();
+    assert(1 == s.client.count && 0 == s.server.count && Client == s.client.last.gameServer && s.out == s.client.last.connection);
+    SteamBridge_ServerRunCallbacks();
+    const auto& arrival = s.server.last;
+    assert(1 == s.server.count && Server == arrival.gameServer && s.listen == arrival.info.listenSocket);
+    assert(k_ESteamNetworkingConnectionState_None == arrival.oldState && k_ESteamNetworkingConnectionState_Connecting == arrival.info.state);
+    CheckAddress(ip, arrival.info.peer);
+    s.in = arrival.connection;
+    assert(0 != s.in && s.out != s.in);
+
+    // A handle of another kind is unknown.
+    SteamBridgeSNSConnectionInfo info{};
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionInfo(s.listen, &info));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSAcceptConnection(s.listen));
+    assert(SB_OK == SteamBridge_SNSAcceptConnection(s.in));
+    assert(SB_OK == SteamBridge_SNSCreatePollGroup(Server, &s.group));
+    assert(SB_OK == SteamBridge_SNSSetConnectionPollGroup(s.in, s.group));
+    // The poll group belongs to the server session, not to the client connection's.
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetConnectionPollGroup(s.out, s.group));
+    SteamBridgeSNSPollGroupHandle unknownRole{};
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSCreatePollGroup(2, &unknownRole));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSCloseConnection(SB_SNS_INVALID_HANDLE, 0, nullptr, 0));
+}
+void CheckQueries(const Fixture& f, const Scenario& s, const SteamBridgeSNSAddress& ip)
+{
+    SteamBridgeSNSConnectionInfo info{};
+    assert(SB_OK == SteamBridge_SNSGetConnectionInfo(s.in, &info));
+    assert(UINT64_C(76561198000000001) == info.peerSteamID && info.peerSteamID == s.server.last.info.peerSteamID);
+    assert(s.listen == info.listenSocket && k_ESteamNetworkingConnectionState_Connected == info.state && 0 == info.endReason);
+    CheckAddress(ip, info.peer);
+
+    SteamBridgeSNSRealTimeStatus status{};
+    assert(SB_OK == SteamBridge_SNSGetConnectionRealTimeStatus(s.out, &status));
+    assert(k_ESteamNetworkingConnectionState_Connected == status.state && 17 == status.ping);
+    assert(0.5f == status.qualityLocal && 0.75f == status.qualityRemote && 9000 == status.sendRate);
+    assert(3 == status.pendingUnreliable && 5 == status.pendingReliable && 7 == status.sentUnackedReliable && INT64_C(5000000000) == status.queueTime);
+
+    CheckConfig(f, s.listen, s.in);
+
+    int64_t userData{};
+    assert(SB_OK == SteamBridge_SNSSetConnectionUserData(s.out, UserData));
+    assert(SB_OK == SteamBridge_SNSSetConnectionUserData(s.in, UserData));
+    assert(SB_OK == SteamBridge_SNSGetConnectionUserData(s.in, &userData) && UserData == userData);
+}
+// Closing the listener forgets the connection accepted on it.
+void CloseListener(const Scenario& s)
+{
+    SteamBridgeSNSConnectionInfo info{};
+    assert(SB_OK == SteamBridge_SNSCloseListenSocket(s.listen));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionInfo(s.in, &info));
+}
+// The server sees the client's close reason, and its own handle stays valid.
+void CloseFromClient(const Fixture& f, const Scenario& s)
+{
+    assert(SB_OK == SteamBridge_SNSCloseConnection(s.out, 1001, "finished", 1));
+    assert(f.forwarded()->snsLinger);
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSCloseConnection(s.out, 0, nullptr, 0));
+    SteamBridge_ServerRunCallbacks();
+    assert(k_ESteamNetworkingConnectionState_ClosedByPeer == s.server.last.info.state && 1001 == s.server.last.info.endReason);
+    assert(0 == std::strcmp("finished", s.server.last.info.debug));
+    SteamBridgeSNSConnectionInfo info{};
+    assert(SB_OK == SteamBridge_SNSGetConnectionInfo(s.in, &info));
+    assert(1001 == info.endReason && 0 == std::strcmp("finished", info.debug));
+}
+// Server shutdown releases the server's resources in order and leaves the client session
+// working; host shutdown then collects the client's remaining leases.
+void ShutdownSessions(const Fixture& f, Scenario& s, bool closedListener)
+{
+    SteamBridgeSNSConnectionHandle first{}, second{};
+    assert(SB_OK == SteamBridge_SNSCreateSocketPair(Client, &first, &second));
+    s.pair = first;
+    SteamBridge_ServerShutdown();
+    if (!closedListener)
+    {
+        assert(0 == f.forwarded()->connectionsAtListenerClose);
+        assert(0 == f.forwarded()->listenersAtGroupDestroy);
+    }
+    assert(0 == f.forwarded()->handlesAtSNSUnregister);
+    assert(1 == f.stat(MOCK_SNS_MESSAGES));
+    assert(SB_OK == SteamBridge_SNSReleaseMessages(&s.serverLease, 1));
+
+    SteamBridgeSNSConnectionInfo info{};
+    assert(SB_OK == SteamBridge_SNSGetConnectionInfo(first, &info));
+    // The server's handles ended with its session.
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionInfo(s.in, &info));
+    Send(first, {'x'}, k_nSteamNetworkingSend_Reliable, 1);
+    SteamBridgeSNSMessage pairMessage{};
+    int32_t               count{};
+    assert(SB_OK == SteamBridge_SNSReceiveMessagesOnConnection(second, &pairMessage, 1, &count));
+    assert(1 == count && second == pairMessage.connection && 1 == pairMessage.bytes);
+    assert('x' == *static_cast<const char*>(pairMessage.data));
+
+    // pairMessage and the client's Exchange lease are still outstanding.
+    SteamBridge_HostShutdown();
+    assert(0 == f.stat(MOCK_SNS_HANDLES) && 0 == f.stat(MOCK_SNS_MESSAGES) && 0 == f.stat(MOCK_HOST_CALLBACKS));
+    assert(0 == f.stat(MOCK_HOST_QUEUED));
+}
+// After a restart, handles of the previous session stay invalid, its leases can still be
+// released harmlessly, and the previous callbacks are no longer called.
+void Restart(const Fixture& f, const char* runtime, Scenario& s, const SteamBridgeSNSAddress& ip)
+{
+    assert(SB_OK == SteamBridge_HostInit(runtime, 1));
+    SteamBridgeSNSConnectionHandle first{}, second{};
+    assert(SB_OK == SteamBridge_SNSCreateSocketPair(Client, &first, &second));
+    SteamBridgeSNSConnectionInfo info{};
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionInfo(s.pair, &info));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionInfo(s.out, &info));
+    assert(SB_OK == SteamBridge_SNSReleaseMessages(&s.clientLease, 1));
+    SteamBridgeSNSPollGroupHandle group{};
+    assert(SB_OK == SteamBridge_SNSCreatePollGroup(Client, &group));
+    assert(SB_OK == SteamBridge_SNSDestroyPollGroup(group));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSDestroyPollGroup(group));
+
+    const auto                       clientEvents = s.client.count, serverEvents = s.server.count;
+    SteamBridgeSNSListenSocketHandle listen{};
+    SteamBridgeSNSConnectionHandle   out{};
+    assert(SB_OK == SteamBridge_ServerInit(0, 27015, 27016, SB_SERVER_MODE_SECURE, "1"));
+    assert(SB_OK == SteamBridge_SNSCreateListenSocketIP(Server, &ip, &listen));
+    assert(SB_OK == SteamBridge_SNSConnectByIPAddress(Client, &ip, &out));
+    SteamBridge_HostRunCallbacks();
+    SteamBridge_ServerRunCallbacks();
+    assert(clientEvents == s.client.count && serverEvents == s.server.count);
+    SteamBridge_HostShutdown();
+    assert(0 == f.stat(MOCK_SNS_HANDLES) && 0 == f.stat(MOCK_SNS_MESSAGES) && 0 == f.stat(MOCK_HOST_CALLBACKS));
+}
+void Run(const Fixture& f, const char* runtime, const SteamBridgeSNSAddress& ip, bool closeListener)
+{
+    Scenario s;
+    StartSessions(runtime, s);
+    Connect(s, ip);
+    CheckQueries(f, s, ip);
+    Exchange(f, s.out, s.in, s.group, s.clientLease, s.serverLease);
+    if (closeListener) CloseListener(s);
+    else
+        CloseFromClient(f, s);
+    ShutdownSessions(f, s, closeListener);
+    Restart(f, runtime, s, ip);
+}
+} // namespace
+int main(int argc, char** argv)
+{
+    assert(2 == argc);
+    auto module = platform::LoadRuntime(argv[1]);
+    assert(module);
+    Fixture f{platform::Resolve<StatFn>(module, "MockHostStat"), platform::Resolve<ForwardedFn>(module, "MockHostForwarded"),
+              platform::Resolve<SendResultFn>(module, "MockHostSetSNSSendResult")};
+    assert(f.stat && f.forwarded && f.sendResult);
+    SteamBridgeSNSAddress ipv4{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1}, 27015};
+    SteamBridgeSNSAddress ipv6{{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 27016};
+    Run(f, argv[1], ipv4, false);
+    Run(f, argv[1], ipv6, true);
+    platform::UnloadRuntime(module);
+}

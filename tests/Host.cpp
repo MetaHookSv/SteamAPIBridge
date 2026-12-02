@@ -186,7 +186,7 @@ void Client(const char* mock)
     assert(SB_OK == SteamBridge_HostInit(mock, 1));
     assert(SB_INVALID_ARGUMENT == SteamBridge_HostInit(mock, 1));
     assert(SteamBridge_HostIsActive() && SteamBridge_HostIsClientActive());
-    assert(7 == mock::stat(MOCK_HOST_CALLBACKS));
+    assert(8 == mock::stat(MOCK_HOST_CALLBACKS));
 
     char     ticket[8]{};
     uint32_t size{};
@@ -574,7 +574,7 @@ void DedicatedServer(const char* mock)
     assert(SB_OK == SteamBridge_ServerInit(0, 27015, 27015, SB_SERVER_MODE_SECURE, "1.0"));
     assert(SB_SERVER_MODE_SECURE == forwarded()->mode);
     assert(SB_INVALID_ARGUMENT == SteamBridge_ServerInit(0, 27015, 27015, SB_SERVER_MODE_SECURE, "1.0"));
-    assert(SteamBridge_ServerIsActive() && 7 == mock::stat(MOCK_HOST_CALLBACKS));
+    assert(SteamBridge_ServerIsActive() && 8 == mock::stat(MOCK_HOST_CALLBACKS));
 
     // Without a client, the networking utilities come from the game server.
     assert(SteamBridge_IsFakeIPv4(0xa9fe0102));

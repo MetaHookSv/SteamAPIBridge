@@ -303,6 +303,126 @@ extern "C"
     // values). The callback may run on any thread; NULL stops forwarding.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_NetworkingSetDebugOutput(int32_t level, SteamBridgeNetworkingDebugCallback callback);
 
+    // SteamNetworkingSockets IP transport (ISteamNetworkingSockets), host mode. Call these on the
+    // host's main thread. Functions that create a listen socket, connection or poll group, and
+    // SteamBridge_SNSSetCallback, take gameServer to select the session: 0 for the client, 1 for
+    // the game server. Every other function finds the session from the handle or lease it is
+    // given. Handles are unique across both sessions and never reused; a handle is invalid after
+    // it is closed or its session shuts down. Addresses are 16 IPv6 bytes in network order (IPv4
+    // as ::ffff:a.b.c.d) and a port in host byte order. The structures below have the same
+    // layout on every supported platform; reserved fields are zero.
+    typedef uint32_t SteamBridgeSNSConnectionHandle;
+    typedef uint32_t SteamBridgeSNSListenSocketHandle;
+    typedef uint32_t SteamBridgeSNSPollGroupHandle;
+    typedef uint64_t SteamBridgeSNSLease;
+    enum
+    {
+        SB_SNS_INVALID_HANDLE = 0,
+        SB_SNS_DEBUG_BYTES    = 128
+    };
+    // The int32 configuration keys SteamBridge_SNSSetConnectionConfigValue and
+    // SteamBridge_SNSSetListenSocketConfigValue accept, the values of Steam's
+    // ESteamNetworkingConfigValue.
+    enum
+    {
+        SB_SNS_CONFIG_SEND_BUFFER_SIZE      = 9,
+        SB_SNS_CONFIG_SEND_RATE_MIN         = 10,
+        SB_SNS_CONFIG_SEND_RATE_MAX         = 11,
+        SB_SNS_CONFIG_NAGLE_TIME            = 12,
+        SB_SNS_CONFIG_TIMEOUT_INITIAL       = 24,
+        SB_SNS_CONFIG_TIMEOUT_CONNECTED     = 25,
+        SB_SNS_CONFIG_RECV_BUFFER_SIZE      = 47,
+        SB_SNS_CONFIG_RECV_BUFFER_MESSAGES  = 48,
+        SB_SNS_CONFIG_RECV_MAX_MESSAGE_SIZE = 49
+    };
+    typedef struct SteamBridgeSNSAddress
+    {
+        uint8_t  ipv6[16];
+        uint16_t port;
+    } SteamBridgeSNSAddress;
+    // A snapshot of Steam's SteamNetConnectionInfo_t.
+    typedef struct SteamBridgeSNSConnectionInfo
+    {
+        uint64_t                         peerSteamID;
+        SteamBridgeSNSListenSocketHandle listenSocket; // The listen socket an incoming connection arrived on, or 0.
+        int32_t                          state;        // ESteamNetworkingConnectionState.
+        int32_t                          endReason;    // ESteamNetConnectionEnd, or the reason the peer closed with.
+        SteamBridgeSNSAddress            peer;
+        char                             debug[SB_SNS_DEBUG_BYTES]; // NUL-terminated end-of-connection text.
+        uint8_t                          reserved[2];
+    } SteamBridgeSNSConnectionInfo;
+    // A connection state change. An incoming connection is first reported in the Connecting
+    // state with the handle to accept and its listen socket.
+    typedef struct SteamBridgeSNSEvent
+    {
+        uint32_t                       gameServer;
+        SteamBridgeSNSConnectionHandle connection;
+        int32_t                        oldState; // ESteamNetworkingConnectionState.
+        uint32_t                       reserved;
+        SteamBridgeSNSConnectionInfo   info;
+    } SteamBridgeSNSEvent;
+    typedef void(STEAMBRIDGE_CALL* SteamBridgeSNSCallback)(void* user, const SteamBridgeSNSEvent* event);
+    // A snapshot of Steam's SteamNetConnectionRealTimeStatus_t for the whole connection.
+    typedef struct SteamBridgeSNSRealTimeStatus
+    {
+        int64_t queueTime; // Microseconds.
+        int32_t state;     // ESteamNetworkingConnectionState.
+        int32_t ping;      // Milliseconds.
+        float   qualityLocal;
+        float   qualityRemote;
+        int32_t sendRate; // Bytes per second.
+        int32_t pendingUnreliable;
+        int32_t pendingReliable;
+        int32_t sentUnackedReliable;
+    } SteamBridgeSNSRealTimeStatus;
+    // A received message. data stays valid until its lease is released or the session shuts down.
+    typedef struct SteamBridgeSNSMessage
+    {
+        SteamBridgeSNSLease lease;
+        int64_t             userData; // The connection's user data when the message was received.
+        int64_t             messageNumber;
+        // dataStorage keeps the pointer 8 bytes wide on 32-bit targets; read data.
+        union
+        {
+            const void* data;
+            uint64_t    dataStorage;
+        };
+        uint32_t                       bytes;
+        SteamBridgeSNSConnectionHandle connection;
+        int32_t                        flags; // Only k_nSteamNetworkingSend_Reliable is set.
+        uint32_t                       reserved;
+    } SteamBridgeSNSMessage;
+    // Events are borrowed during synchronous host/server callback dispatch. NULL stops delivery.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetCallback(uint32_t gameServer, SteamBridgeSNSCallback callback, void* user);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCreateListenSocketIP(uint32_t gameServer, const SteamBridgeSNSAddress* address, SteamBridgeSNSListenSocketHandle* listenSocket);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetListenSocketAddress(SteamBridgeSNSListenSocketHandle listenSocket, SteamBridgeSNSAddress* address);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCloseListenSocket(SteamBridgeSNSListenSocketHandle listenSocket);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCreatePollGroup(uint32_t gameServer, SteamBridgeSNSPollGroupHandle* group);
+    // The group must belong to the connection's session. Use group 0 to remove a connection from its poll group.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetConnectionPollGroup(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSPollGroupHandle group);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSDestroyPollGroup(SteamBridgeSNSPollGroupHandle group);
+    // Outgoing IP connections require gameServer = 0.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSConnectByIPAddress(uint32_t gameServer, const SteamBridgeSNSAddress* address, SteamBridgeSNSConnectionHandle* connection);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSAcceptConnection(SteamBridgeSNSConnectionHandle connection);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCloseConnection(SteamBridgeSNSConnectionHandle connection, int32_t reason, const char* debug, uint32_t linger);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionInfo(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSConnectionInfo* info);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetConnectionUserData(SteamBridgeSNSConnectionHandle connection, int64_t userData);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionUserData(SteamBridgeSNSConnectionHandle connection, int64_t* userData);
+    // Pass Steam send flags unchanged. An SDK rejection returns SB_FAILED and its numeric EResult.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSendMessageToConnection(SteamBridgeSNSConnectionHandle connection, const void* data, uint32_t bytes, int32_t flags, int32_t* result, int64_t* messageNumber);
+    // Receives up to capacity descriptors. Only the reliable bit is preserved in flags.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSReceiveMessagesOnConnection(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSMessage* messages, int32_t capacity, int32_t* count);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSReceiveMessagesOnPollGroup(SteamBridgeSNSPollGroupHandle group, SteamBridgeSNSMessage* messages, int32_t capacity, int32_t* count);
+    // Releases each borrowed payload by lease; leases of both sessions may be mixed. Releasing
+    // a lease again is harmless, including after its session shut down.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSReleaseMessages(const SteamBridgeSNSLease* leases, int32_t count);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionRealTimeStatus(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSRealTimeStatus* status);
+    // Only the SB_SNS_CONFIG_* keys are accepted.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetConnectionConfigValue(SteamBridgeSNSConnectionHandle connection, int32_t key, int32_t value);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetListenSocketConfigValue(SteamBridgeSNSListenSocketHandle listenSocket, int32_t key, int32_t value);
+    // Creates two connected endpoints in one session for local testing.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCreateSocketPair(uint32_t gameServer, SteamBridgeSNSConnectionHandle* first, SteamBridgeSNSConnectionHandle* second);
+
     // Server browsing (ISteamMatchmakingServers), host mode with an initialized client. IPv4
     // addresses and ports are in host byte order, as Steam reports them. A list request or a
     // server query answers through its callback, synchronously during SteamBridge_HostRunCallbacks;

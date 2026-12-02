@@ -8,6 +8,8 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <map>
+#include <set>
 #include <vector>
 
 namespace
@@ -343,9 +345,210 @@ public:
 
 SteamNetworkingFakeIPResult_t fakeIP{};
 
+class NetworkingSockets;
+extern NetworkingSockets serverSockets;
+int                      snsMessages{};
+EResult                  snsSendResult = k_EResultOK;
+
+struct Endpoint
+{
+    NetworkingSockets*       peer{};
+    HSteamNetConnection      remote{};
+    SteamNetConnectionInfo_t info{};
+    HSteamNetPollGroup       group{};
+    int64                    userData{-1}, nextNumber{};
+};
 class NetworkingSockets final : public StubNetworkingSockets
 {
 public:
+    // Native handle ranges deliberately overlap between sessions.
+    uint32                                  next{};
+    std::map<uint32, Endpoint>              connections;
+    std::map<uint32, SteamNetworkingIPAddr> listeners;
+    std::set<uint32>                        groups;
+    std::deque<FakeMessage*>                messages;
+    HSteamListenSocket                      CreateListenSocketIP(const SteamNetworkingIPAddr& addr, int options, const SteamNetworkingConfigValue_t* config) override
+    {
+        if (options || config) return 0;
+        listeners[++next] = addr;
+        return next;
+    }
+    bool GetListenSocketAddress(HSteamListenSocket id, SteamNetworkingIPAddr* addr) override
+    {
+        if (!listeners.count(id)) return false;
+        *addr = listeners.at(id);
+        return true;
+    }
+    bool CloseListenSocket(HSteamListenSocket id) override
+    {
+        forwarded.connectionsAtListenerClose = int(connections.size());
+        for (auto it = connections.begin(); it != connections.end();)
+        {
+            auto current = it++;
+            if (current->second.info.m_hListenSocket == id)
+                CloseConnection(current->first, 0, nullptr, false);
+        }
+        return listeners.erase(id) != 0;
+    }
+    void Status(uint32 id, ESteamNetworkingConnectionState state)
+    {
+        auto&                                     info = connections.at(id).info;
+        SteamNetConnectionStatusChangedCallback_t event{};
+        event.m_hConn     = id;
+        event.m_eOldState = info.m_eState;
+        info.m_eState     = state;
+        event.m_info      = info;
+        auto data         = reinterpret_cast<const char*>(&event);
+        queue.push_back({event.k_iCallback, this == &serverSockets, {data, data + sizeof(event)}});
+    }
+    HSteamNetConnection ConnectByIPAddress(const SteamNetworkingIPAddr& addr, int options, const SteamNetworkingConfigValue_t* config) override
+    {
+        if (options || config) return 0;
+        for (auto& [listen, local] : serverSockets.listeners)
+        {
+            if (!(local == addr)) continue;
+            auto  a = ++next, b = ++serverSockets.next;
+            auto& out             = connections[a];
+            auto& in              = serverSockets.connections[b];
+            out.peer              = &serverSockets;
+            out.remote            = b;
+            in.peer               = this;
+            in.remote             = a;
+            out.info.m_addrRemote = in.info.m_addrRemote = addr;
+            in.info.m_hListenSocket                      = listen;
+            in.info.m_identityRemote.SetSteamID64(76561198000000001ull);
+            Status(a, k_ESteamNetworkingConnectionState_Connecting);
+            serverSockets.Status(b, k_ESteamNetworkingConnectionState_Connecting);
+            return a;
+        }
+        return 0;
+    }
+    EResult AcceptConnection(HSteamNetConnection id) override
+    {
+        if (!connections.count(id)) return k_EResultInvalidState;
+        auto& c = connections.at(id);
+        Status(id, k_ESteamNetworkingConnectionState_Connected);
+        c.peer->Status(c.remote, k_ESteamNetworkingConnectionState_Connected);
+        return k_EResultOK;
+    }
+    bool CreateSocketPair(HSteamNetConnection* a, HSteamNetConnection* b, bool network, const SteamNetworkingIdentity* x, const SteamNetworkingIdentity* y) override
+    {
+        if (network || x || y) return false;
+        *a                            = ++next;
+        *b                            = ++next;
+        connections[*a]               = {this, *b};
+        connections[*b]               = {this, *a};
+        connections[*a].info.m_eState = connections[*b].info.m_eState = k_ESteamNetworkingConnectionState_Connected;
+        return true;
+    }
+    bool CloseConnection(HSteamNetConnection id, int reason, const char* debug, bool linger) override
+    {
+        auto it = connections.find(id);
+        if (it == connections.end()) return false;
+        auto& c = it->second;
+        if (c.peer && c.peer->connections.count(c.remote))
+        {
+            auto& peer             = c.peer->connections.at(c.remote);
+            peer.info.m_eEndReason = reason;
+            std::snprintf(peer.info.m_szEndDebug, sizeof(peer.info.m_szEndDebug), "%s", debug ? debug : "");
+            c.peer->Status(c.remote, k_ESteamNetworkingConnectionState_ClosedByPeer);
+            peer.peer = nullptr;
+        }
+        std::erase_if(messages, [&](FakeMessage* m) {
+            if (m->m_conn != id) return false;
+            m->Release();
+            return true;
+        });
+        forwarded.snsLinger = linger;
+        connections.erase(it);
+        return true;
+    }
+    HSteamNetPollGroup CreatePollGroup() override
+    {
+        groups.insert(++next);
+        return next;
+    }
+    bool DestroyPollGroup(HSteamNetPollGroup group) override
+    {
+        forwarded.listenersAtGroupDestroy = int(listeners.size());
+        for (auto& [id, c] : connections)
+            if (c.group == group) c.group = 0;
+        return groups.erase(group) != 0;
+    }
+    bool SetConnectionPollGroup(HSteamNetConnection id, HSteamNetPollGroup group) override
+    {
+        if (!connections.count(id) || (group && !groups.count(group))) return false;
+        connections.at(id).group = group;
+        return true;
+    }
+    bool SetConnectionUserData(HSteamNetConnection id, int64 data) override
+    {
+        if (!connections.count(id)) return false;
+        connections.at(id).userData = data;
+        return true;
+    }
+    int64 GetConnectionUserData(HSteamNetConnection id) override { return connections.at(id).userData; }
+    bool  GetConnectionInfo(HSteamNetConnection id, SteamNetConnectionInfo_t* info) override
+    {
+        if (!connections.count(id)) return false;
+        *info = connections.at(id).info;
+        return true;
+    }
+    EResult GetConnectionRealTimeStatus(HSteamNetConnection id, SteamNetConnectionRealTimeStatus_t* rt, int lanes, SteamNetConnectionRealTimeLaneStatus_t* lane) override
+    {
+        if (!connections.count(id) || lanes || lane) return k_EResultInvalidParam;
+        rt->m_eState                    = connections.at(id).info.m_eState;
+        rt->m_nPing                     = 17;
+        rt->m_flConnectionQualityLocal  = 0.5f;
+        rt->m_flConnectionQualityRemote = 0.75f;
+        rt->m_nSendRateBytesPerSecond   = 9000;
+        rt->m_cbPendingUnreliable       = 3;
+        rt->m_cbPendingReliable         = 5;
+        rt->m_cbSentUnackedReliable     = 7;
+        rt->m_usecQueueTime             = INT64_C(5000000000);
+        return k_EResultOK;
+    }
+    EResult SendMessageToConnection(HSteamNetConnection id, const void* data, uint32 bytes, int flags, int64* number) override
+    {
+        forwarded.snsFlags = flags;
+        if (snsSendResult != k_EResultOK) return snsSendResult;
+        auto& c = connections.at(id);
+        if (!c.peer) return k_EResultInvalidState;
+        auto* m = new FakeMessage;
+        ++snsMessages;
+        m->m_pfnRelease = [](SteamNetworkingMessage_t* msg) {
+            --snsMessages;
+            delete static_cast<FakeMessage*>(msg);
+        };
+        if (bytes) m->bytes.assign(static_cast<const char*>(data), static_cast<const char*>(data) + bytes);
+        m->m_pData          = m->bytes.data();
+        m->m_cbSize         = bytes;
+        m->m_conn           = c.remote;
+        m->m_nFlags         = flags;
+        m->m_nMessageNumber = *number = ++c.nextNumber;
+        c.peer->messages.push_back(m);
+        return k_EResultOK;
+    }
+    int Receive(bool poll, uint32 id, SteamNetworkingMessage_t** out, int capacity)
+    {
+        int n = 0;
+        for (auto it = messages.begin(); it != messages.end() && n < capacity;)
+        {
+            auto  m = *it;
+            auto& c = connections.at(m->m_conn);
+            if (id == (poll ? c.group : m->m_conn))
+            {
+                m->m_nConnUserData = c.userData;
+                out[n++]           = m;
+                it                 = messages.erase(it);
+            }
+            else
+                ++it;
+        }
+        return n;
+    }
+    int  ReceiveMessagesOnConnection(HSteamNetConnection id, SteamNetworkingMessage_t** out, int capacity) override { return Receive(false, id, out, capacity); }
+    int  ReceiveMessagesOnPollGroup(HSteamNetPollGroup id, SteamNetworkingMessage_t** out, int capacity) override { return Receive(true, id, out, capacity); }
     bool BeginAsyncRequestFakeIP(int ports) override
     {
         forwarded.fakeIPPorts = ports;
@@ -365,6 +568,18 @@ FSteamNetworkingSocketsDebugOutput debugOutput;
 class NetworkingUtils final : public StubNetworkingUtils
 {
 public:
+    explicit NetworkingUtils(NetworkingSockets& owner) : sockets(owner) {}
+    NetworkingSockets& sockets;
+    bool               SetConfigValue(ESteamNetworkingConfigValue key, ESteamNetworkingConfigScope scope, intptr_t object, ESteamNetworkingConfigDataType type, const void* value) override
+    {
+        if (type != k_ESteamNetworkingConfig_Int32) return false;
+        if (scope == k_ESteamNetworkingConfig_Connection && !sockets.connections.count(uint32_t(object))) return false;
+        if (scope == k_ESteamNetworkingConfig_ListenSocket && !sockets.listeners.count(uint32_t(object))) return false;
+        forwarded.snsKey   = key;
+        forwarded.snsScope = scope;
+        forwarded.snsValue = *static_cast<const int32_t*>(value);
+        return true;
+    }
     void SetDebugOutputFunction(ESteamNetworkingSocketsDebugOutputType level, FSteamNetworkingSocketsDebugOutput function) override
     {
         forwarded.debugLevel = level;
@@ -377,7 +592,7 @@ public:
         std::snprintf(text, size, "%u.%u.%u.%u:%u", ip >> 24, (ip >> 16) & 0xff, (ip >> 8) & 0xff, ip & 0xff, unsigned(address.m_port));
     }
     void SteamNetworkingIdentity_ToString(const SteamNetworkingIdentity& identity, char* text, size_t size) override { std::snprintf(text, size, "steamid:%llu", static_cast<unsigned long long>(identity.GetSteamID64())); }
-} utils;
+} utils(clientSockets), serverUtils(serverSockets);
 } // namespace
 
 extern "C"
@@ -389,7 +604,9 @@ extern "C"
     }
     S_API void S_CALLTYPE SteamAPI_Shutdown()
     {
-        clientInitialized = false;
+        std::erase_if(queue, [](const Queued& q) { return !q.gameServer && q.id == SteamNetConnectionStatusChangedCallback_t::k_iCallback; });
+        clientInitialized  = false;
+        clientSockets.next = 0;
         ++shutdowns;
     }
     S_API void S_CALLTYPE SteamAPI_RunCallbacks()
@@ -424,7 +641,9 @@ extern "C"
     }
     S_API void S_CALLTYPE SteamGameServer_Shutdown()
     {
-        serverInitialized = false;
+        std::erase_if(queue, [](const Queued& q) { return q.gameServer && q.id == SteamNetConnectionStatusChangedCallback_t::k_iCallback; });
+        serverInitialized  = false;
+        serverSockets.next = 0;
         ++serverShutdowns;
     }
     S_API void S_CALLTYPE       SteamGameServer_RunCallbacks() { Dispatch(true); }
@@ -434,11 +653,19 @@ extern "C"
         if (!serverInitialized) return nullptr;
         if (!std::strcmp(version, STEAMGAMESERVER_INTERFACE_VERSION)) return &server;
         if (!std::strcmp(version, STEAMNETWORKINGSOCKETS_INTERFACE_VERSION)) return steamUser == 2 ? &serverSockets : nullptr;
-        if (!std::strcmp(version, STEAMNETWORKINGUTILS_INTERFACE_VERSION)) return !steamUser ? &utils : nullptr;
+        if (!std::strcmp(version, STEAMNETWORKINGUTILS_INTERFACE_VERSION)) return !steamUser ? &serverUtils : nullptr;
         return nullptr;
     }
     S_API void S_CALLTYPE SteamAPI_RegisterCallback(CCallbackBase* callback, int) { callbacks.push_back(callback); }
-    S_API void S_CALLTYPE SteamAPI_UnregisterCallback(CCallbackBase* callback) { std::erase(callbacks, callback); }
+    S_API void S_CALLTYPE SteamAPI_UnregisterCallback(CCallbackBase* callback)
+    {
+        if (callback->GetICallback() == SteamNetConnectionStatusChangedCallback_t::k_iCallback)
+        {
+            const auto& sockets              = Peek::GameServer(callback) ? serverSockets : clientSockets;
+            forwarded.handlesAtSNSUnregister = int(sockets.connections.size() + sockets.listeners.size() + sockets.groups.size());
+        }
+        std::erase(callbacks, callback);
+    }
     S_API void S_CALLTYPE SteamAPI_UseBreakpadCrashHandler(const char* version, const char* date, const char* time, bool fullMemoryDumps, void*, PFNPreMinidumpCallback)
     {
         ++forwarded.breakpadCalls;
@@ -450,6 +677,7 @@ extern "C"
     S_API void S_CALLTYPE SteamAPI_SetBreakpadAppID(uint32 appID) { forwarded.breakpadAppID = appID; }
 
     // Fixture control.
+    S_API void S_CALLTYPE MockHostSetSNSSendResult(int result) { snsSendResult = EResult(result); }
     S_API void S_CALLTYPE MockHostSetFailInit(int value) { failInit = value; }
     S_API void S_CALLTYPE MockHostSetVoiceResult(int value) { voiceResult = value; }
     // Applies to the next client initialization. A NULL language makes SteamApps return NULL.
@@ -529,6 +757,10 @@ extern "C"
             case MOCK_HOST_SHUTDOWNS: return shutdowns;
             case MOCK_HOST_SERVER_SHUTDOWNS: return serverShutdowns;
             case MOCK_HOST_CALLBACKS: return int(callbacks.size());
+            case MOCK_SNS_MESSAGES: return snsMessages;
+            case MOCK_SNS_HANDLES:
+                return int(clientSockets.connections.size() + clientSockets.listeners.size() + clientSockets.groups.size() +
+                           serverSockets.connections.size() + serverSockets.listeners.size() + serverSockets.groups.size());
             default: return int(queue.size());
         }
     }
