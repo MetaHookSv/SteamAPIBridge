@@ -26,7 +26,7 @@ set(STEAMSDK_SOURCE_PATH "$ENV{STEAMSDK_SOURCE_PATH}" CACHE PATH "Read-only Stea
 include(cmake/Dependencies.cmake)
 steambridge_prepare_dependencies()
 include(cmake/SourceGroups.cmake)
-add_library(SteamAPIBridge SHARED src/SteamAPIBridge.cpp src/Host.cpp src/SNS.cpp src/SNS.h src/Platform.h src/LegacyInterfaces.h)
+add_library(SteamAPIBridge SHARED src/SteamAPIBridge.cpp src/Host.cpp src/SteamNetworkingSockets.cpp src/SteamNetworkingSockets.h src/Platform.h src/LegacyInterfaces.h)
 steambridge_assign_source_groups(SteamAPIBridge)
 add_library(SteamAPIBridge::SteamAPIBridge ALIAS SteamAPIBridge)
 target_compile_features(SteamAPIBridge PRIVATE cxx_std_20)

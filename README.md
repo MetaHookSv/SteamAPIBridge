@@ -205,10 +205,10 @@ shutdown, favorites, friends, avatars and their images, VAC status and the match
 covers plugin mode: absent/uninitialized Steam, legacy (x86) and intermediate-modern
 exports, exact-version availability and retry, SteamID/screenshots, cookie/certificate
 forwarding, stream events, context isolation, cancellation and reentrant destruction.
-`SteamBridge.SNS` exercises IPv4-mapped and IPv6 connections between mock client and
-server sessions, callback routing, bidirectional batched delivery, lease lifetime,
-send failures, configuration, status fields and session restart. Fixtures never
-initialize the real Steam client or make network requests.
+`SteamBridge.SteamNetworkingSockets` exercises IPv4-mapped and IPv6 connections
+between mock client and server sessions, callback routing, bidirectional batched
+delivery, lease lifetime, send failures, configuration, status fields and session
+restart. Fixtures never initialize the real Steam client or make network requests.
 
 Two manual tools are built but not run by CTest. `SteamBridgeLoadSmoke` (Windows)
 accepts real Steam DLL and consumer DLL paths for loader-only checks.
