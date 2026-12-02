@@ -117,19 +117,24 @@ them before `SteamBridge_HostShutdown`.
 
 ### SteamNetworkingSockets IP transport
 
-Call the `SteamBridge_SNS*` functions on the host main thread. Pass `gameServer = 0`
-for the initialized client session or `1` for the game server. Each session owns its
-listeners, connections, poll groups and callback subscription. Zero is an invalid
-handle. `SNSConnectByIPAddress` requires the client role. Both roles can create IP
-listeners and in-process socket pairs. Addresses contain 16 IPv6 bytes and a host-order
-port. Encode IPv4 as `::ffff:a.b.c.d`.
+Call the `SteamBridge_SNS*` functions on the host main thread. The functions that create
+a listen socket, connection or poll group, and `SNSSetCallback`, take `gameServer = 0`
+for the initialized client session or `1` for the game server. Every other function
+takes a handle (`SteamBridgeSNSConnectionHandle`, `SteamBridgeSNSListenSocketHandle`,
+`SteamBridgeSNSPollGroupHandle`) or a `SteamBridgeSNSLease` and finds the session from
+it. Handles are unique across both sessions and every handle kind, and are never reused.
+Zero is an invalid handle. Each session owns its listen sockets, connections, poll
+groups and callback subscription. `SNSConnectByIPAddress` requires the client session.
+Both sessions can create IP listen sockets and in-process socket pairs. Addresses contain
+16 IPv6 bytes and a host-order port. Encode IPv4 as `::ffff:a.b.c.d`.
 
-Install `SNSSetCallback` before opening a listener. The corresponding
+Install `SNSSetCallback` before opening a listen socket. The corresponding
 `SteamBridge_HostRunCallbacks` or `SteamBridge_ServerRunCallbacks` delivers a borrowed
 state snapshot synchronously. Copy it to retain it. The incoming Connecting event
-contains the connection to accept and the listener it arrived on. Incoming connections
-without a subscriber are closed. Use `SNSSetConnectionPollGroup` to receive a group
-of connections together, or pass group zero to detach a connection.
+contains the connection to accept and the listen socket it arrived on. Incoming
+connections without a subscriber are closed. Use `SNSSetConnectionPollGroup` to receive
+a group of connections together, or pass group zero to detach a connection. The group
+must belong to the connection's session.
 
 `SNSSendMessageToConnection` forwards the Steam send flags. On success it returns
 `SB_OK`, the numeric Steam EResult and the assigned message number. On SDK rejection
@@ -139,22 +144,26 @@ pending and unacknowledged bytes, and queue time in microseconds.
 
 Receive supplies descriptors in the caller's array. Each descriptor borrows its entire
 payload directly from a native message and carries its own lease. Only the reliable
-bit is meaningful in the receive flags. Pass lease IDs to `SNSReleaseMessages` with
-the receiving role. Closing a connection invalidates its handle immediately and
-preserves outstanding leases. Closing a listener also invalidates its accepted connections.
-Session shutdown closes connections, closes listeners, destroys poll groups and releases
-all outstanding messages before unregistering callbacks. Borrowed payloads then expire.
-Releasing a previously issued lease again with the same role is a safe no-op, even
-after shutdown or reinitialization. Register a fresh callback for each new session.
-Server shutdown preserves client resources. Host shutdown retains its existing behavior
-of shutting down an active server first.
+bit is meaningful in the receive flags. Pass leases to `SNSReleaseMessages`; a lease
+records its session, so leases of both sessions can be released together. A list that
+contains a lease that was never issued returns `SB_INVALID_ARGUMENT` and releases
+nothing. Closing a connection invalidates its handle immediately and preserves
+outstanding leases. Closing a listen socket also invalidates its accepted connections.
+Session shutdown closes connections, closes listen sockets, destroys poll groups and
+releases all outstanding messages before unregistering callbacks. Borrowed payloads and
+the session's handles then expire. Releasing a previously issued lease again is a safe
+no-op, even after shutdown or reinitialization. Register a fresh callback for each new
+session. Server shutdown preserves client resources. Host shutdown retains its existing
+behavior of shutting down an active server first.
 
-`SNSSetConfigValue` accepts integer values on a connection or listen socket for
-SendBufferSize, RecvBufferSize, RecvBufferMessages, RecvMaxMessageSize, SendRateMin,
-SendRateMax, TimeoutInitial, TimeoutConnected and NagleTime. Other keys or scopes,
-including IP_AllowWithoutAuth and callback settings, return `SB_INVALID_ARGUMENT`.
-Invalid handles and role mismatches in an active session also return
-`SB_INVALID_ARGUMENT`. An inactive session or missing required interface returns
+`SNSSetConnectionConfigValue` and `SNSSetListenSocketConfigValue` accept integer values
+for SendBufferSize, RecvBufferSize, RecvBufferMessages, RecvMaxMessageSize, SendRateMin,
+SendRateMax, TimeoutInitial, TimeoutConnected and NagleTime. Other keys, including
+IP_AllowWithoutAuth and callback settings, return `SB_INVALID_ARGUMENT`.
+
+A handle that is unknown, of another kind, closed, or from a session that shut down
+returns `SB_INVALID_ARGUMENT`, as does an unknown `gameServer` value. Creating in a
+session that is not running, or configuring without the networking utilities, returns
 `SB_UNAVAILABLE`.
 
 ## Build and install
