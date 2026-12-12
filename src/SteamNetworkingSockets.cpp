@@ -173,19 +173,20 @@ template <class F> SteamBridgeStatus WithPollGroup(SteamBridgeSNSPollGroupHandle
 
 // The SB_SNS_CAP_* bits a running session supports. P2P, SDR and session tickets are not
 // implemented, so their bits stay clear.
-uint64_t Capabilities(const Session& session)
+uint64_t CapabilityBits(const Session& session)
 {
     uint64_t capabilities = SB_SNS_CAP_IP_LISTEN | SB_SNS_CAP_IPV6 | SB_SNS_CAP_REAL_TIME_STATUS | SB_SNS_CAP_TRANSPORT_AUTHENTICATION;
-    // Only the client connects out (SteamBridge_SNSConnectByIPAddress).
+    // Only the client connects out.
     if (RoleOf(session) == ClientRole) capabilities |= SB_SNS_CAP_IP_CONNECT;
     // The fake packet settings are global and go through whichever session has the utilities.
     if (AnyUtils()) capabilities |= SB_SNS_CAP_FAKE_NETWORK;
     return capabilities;
 }
 
-// Copies the session's authentication status into status, which the caller has zeroed. A
-// negative availability is a problem Steam reports, so it is SB_FAILED.
-SteamBridgeStatus CopyAuthenticationStatus(Session& session, SteamBridgeSNSAuthenticationStatus& status)
+// Reads the session's authentication status into status. The caller zeroes status, so the
+// copied diagnostics stay NUL-terminated even when Steam fills its whole buffer. A negative
+// availability is a problem Steam reports: SB_FAILED.
+SteamBridgeStatus ReadAuthenticationStatus(Session& session, SteamBridgeSNSAuthenticationStatus& status)
 {
     SteamNetAuthenticationStatus_t details{};
     status.availability = session.sockets->GetAuthenticationStatus(&details);
@@ -677,7 +678,7 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetCapabilities(uint32_t gameS
     if (!capabilities) return SB_INVALID_ARGUMENT;
     *capabilities = 0;
     return WithSession(gameServer, [&](const Session& session) {
-        *capabilities = Capabilities(session);
+        *capabilities = CapabilityBits(session);
         return SB_OK;
     });
 }
@@ -689,7 +690,7 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSInitAuthentication(uint32_t ga
     return WithSession(gameServer, [&](Session& session) {
         // InitAuthentication returns the availability; the details come with the status query.
         session.sockets->InitAuthentication();
-        return CopyAuthenticationStatus(session, *status);
+        return ReadAuthenticationStatus(session, *status);
     });
 }
 
@@ -697,5 +698,5 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetAuthenticationStatus(uint32
 {
     if (!status) return SB_INVALID_ARGUMENT;
     *status = {};
-    return WithSession(gameServer, [&](Session& session) { return CopyAuthenticationStatus(session, *status); });
+    return WithSession(gameServer, [&](Session& session) { return ReadAuthenticationStatus(session, *status); });
 }

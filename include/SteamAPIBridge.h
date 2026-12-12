@@ -498,6 +498,7 @@ extern "C"
         SB_SNS_AVAILABILITY_ATTEMPTING  = 3,
         SB_SNS_AVAILABILITY_CURRENT     = 100
     };
+    // The size of SteamBridgeSNSAuthenticationStatus::debug, as of Steam's m_debugMsg.
     enum
     {
         SB_SNS_AUTHENTICATION_DEBUG_BYTES = 256
@@ -506,7 +507,7 @@ extern "C"
     typedef struct SteamBridgeSNSAuthenticationStatus
     {
         int32_t availability;                             // An SB_SNS_AVAILABILITY_* value.
-        char    debug[SB_SNS_AUTHENTICATION_DEBUG_BYTES]; // NUL-terminated English diagnostics.
+        char    debug[SB_SNS_AUTHENTICATION_DEBUG_BYTES]; // Steam's English diagnostics, NUL-terminated.
     } SteamBridgeSNSAuthenticationStatus;
     // Transport authentication: the certificates the session needs for authenticated, encrypted
     // connections. It authenticates the transport, not the player, and does not replace the game's

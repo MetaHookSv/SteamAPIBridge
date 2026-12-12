@@ -34,7 +34,8 @@ struct MockHostForwardedData
     float    snsFloatValue;
     int      connectionsAtListenerClose, listenersAtGroupDestroy, handlesAtSNSUnregister;
     bool     snsLinger;
-    int      snsAuthenticationInits;
+    // InitAuthentication calls of the client [0] and the game server [1].
+    int snsAuthenticationInits[2];
     // Server list requests (the SB_SERVER_LIST_* kind), their first filter and the calls made on them.
     int      listKind;
     uint32_t listAppID;

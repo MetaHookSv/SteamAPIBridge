@@ -254,10 +254,10 @@ forwarding, stream events, context isolation, cancellation and reentrant destruc
 `SteamBridge.SteamNetworkingSockets` exercises IPv4-mapped and IPv6 connections
 between mock client and server sessions, callback routing, bidirectional batched
 delivery, lease lifetime, send failures, configuration, global network simulation
-settings, diagnostics text, address formatting, status fields and session restart, and the
-capabilities and transport authentication status of a client only, a dedicated server,
-both sessions, sessions without SteamNetworkingSockets or networking utilities, and
-sessions that shut down and restart. Fixtures never initialize the real Steam client or make network requests.
+settings, diagnostics text, address formatting, status fields and session restart. It also
+checks capabilities and transport authentication for a client only, a dedicated server and
+both sessions, with SteamNetworkingSockets or the networking utilities missing, through
+authentication failure and retry, and across shutdown and restart. Fixtures never initialize the real Steam client or make network requests.
 
 Two manual tools are built but not run by CTest. `SteamBridgeLoadSmoke` (Windows)
 accepts real Steam DLL and consumer DLL paths for loader-only checks.
