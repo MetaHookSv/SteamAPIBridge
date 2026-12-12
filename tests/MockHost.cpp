@@ -367,6 +367,7 @@ struct Endpoint
     HSteamNetPollGroup       group{};
     int64                    userData{-1}, nextNumber{};
     std::string              name;
+    std::map<int, int32>     config; // The settings made on this connection.
 };
 class NetworkingSockets final : public StubNetworkingSockets
 {
@@ -377,6 +378,8 @@ public:
     std::map<uint32, SteamNetworkingIPAddr> listeners;
     std::set<uint32>                        groups;
     std::deque<FakeMessage*>                messages;
+    // The settings made on each listen socket; its incoming connections inherit them.
+    std::map<uint32, std::map<int, int32>> listenerConfig;
     // Transport authentication. InitAuthentication starts the first attempt and retries after a
     // failure; MockHostSetSNSAuthentication sets any status, and a session shutdown resets it.
     ESteamNetworkingAvailability authentication = k_ESteamNetworkingAvailability_NeverTried;
@@ -426,6 +429,7 @@ public:
             if (current->second.info.m_hListenSocket == id)
                 CloseConnection(current->first, 0, nullptr, false);
         }
+        listenerConfig.erase(id);
         return listeners.erase(id) != 0;
     }
     void Status(uint32 id, ESteamNetworkingConnectionState state)
@@ -622,6 +626,40 @@ public:
 
 // FakeIPs are 169.254.0.0/16, as Steam allocates them.
 FSteamNetworkingSocketsDebugOutput debugOutput;
+// Global settings, which like Steam's belong to the process rather than to a session.
+std::map<int, int32> globalInt32Config;
+std::map<int, float> globalFloatConfig;
+// A MOCK_SNS_CONFIG_READ_* value; MockHostSetSNSConfigReadFault sets it.
+int configReadFault = MOCK_SNS_CONFIG_READ_OK;
+// The fake packet percentages and jitter times are float; every other key the tests use is int32.
+// The float keys mirror the float cases of the bridge's IsAllowedGlobalConfigKey; change both.
+ESteamNetworkingConfigDataType ConfigType(ESteamNetworkingConfigValue key)
+{
+    switch (key)
+    {
+        case k_ESteamNetworkingConfig_FakePacketLoss_Send:
+        case k_ESteamNetworkingConfig_FakePacketLoss_Recv:
+        case k_ESteamNetworkingConfig_FakePacketReorder_Send:
+        case k_ESteamNetworkingConfig_FakePacketReorder_Recv:
+        case k_ESteamNetworkingConfig_FakePacketDup_Send:
+        case k_ESteamNetworkingConfig_FakePacketDup_Recv:
+        case k_ESteamNetworkingConfig_FakePacketJitter_Send_Avg:
+        case k_ESteamNetworkingConfig_FakePacketJitter_Send_Max:
+        case k_ESteamNetworkingConfig_FakePacketJitter_Send_Pct:
+        case k_ESteamNetworkingConfig_FakePacketJitter_Recv_Avg:
+        case k_ESteamNetworkingConfig_FakePacketJitter_Recv_Max:
+        case k_ESteamNetworkingConfig_FakePacketJitter_Recv_Pct: return k_ESteamNetworkingConfig_Float;
+        default: return k_ESteamNetworkingConfig_Int32;
+    }
+}
+// Copies the 4-byte value of key from settings, or fallback when it is not there.
+template <class T> ESteamNetworkingGetConfigValueResult ReadSetting(const std::map<int, T>& settings, int key, T fallback, void* result)
+{
+    const auto it    = settings.find(key);
+    const T    value = it == settings.end() ? fallback : it->second;
+    std::memcpy(result, &value, sizeof(value));
+    return it == settings.end() ? k_ESteamNetworkingGetConfigValue_OKInherited : k_ESteamNetworkingGetConfigValue_OK;
+}
 class NetworkingUtils final : public StubNetworkingUtils
 {
 public:
@@ -635,9 +673,9 @@ public:
             forwarded.snsKey   = key;
             forwarded.snsScope = scope;
             forwarded.snsType  = type;
-            if (type == k_ESteamNetworkingConfig_Float) forwarded.snsFloatValue = *static_cast<const float*>(value);
+            if (type == k_ESteamNetworkingConfig_Float) globalFloatConfig[key] = forwarded.snsFloatValue = *static_cast<const float*>(value);
             else
-                forwarded.snsValue = *static_cast<const int32_t*>(value);
+                globalInt32Config[key] = forwarded.snsValue = *static_cast<const int32_t*>(value);
             return true;
         }
         if (type != k_ESteamNetworkingConfig_Int32) return false;
@@ -646,7 +684,39 @@ public:
         forwarded.snsKey   = key;
         forwarded.snsScope = scope;
         forwarded.snsValue = *static_cast<const int32_t*>(value);
+        if (scope == k_ESteamNetworkingConfig_Connection) sockets.connections.at(uint32_t(object)).config[key] = forwarded.snsValue;
+        else
+            sockets.listenerConfig[uint32_t(object)][key] = forwarded.snsValue;
         return true;
+    }
+    // Steam's contract: type may be NULL, and bytes receives the size the value needs, also when
+    // result is NULL or too small. A connection inherits what it did not set from its listen
+    // socket, then from the global settings, then from the defaults.
+    ESteamNetworkingGetConfigValueResult GetConfigValue(ESteamNetworkingConfigValue key, ESteamNetworkingConfigScope scope, intptr_t object, ESteamNetworkingConfigDataType* type, void* result, size_t* bytes) override
+    {
+        if (configReadFault == MOCK_SNS_CONFIG_READ_UNKNOWN_KEY) return k_ESteamNetworkingGetConfigValue_BadValue;
+        const ESteamNetworkingConfigDataType keyType = ConfigType(key);
+        if (type)
+        {
+            const auto otherType = keyType == k_ESteamNetworkingConfig_Float ? k_ESteamNetworkingConfig_Int32 : k_ESteamNetworkingConfig_Float;
+            *type                = configReadFault == MOCK_SNS_CONFIG_READ_WRONG_TYPE ? otherType : keyType;
+        }
+        const size_t capacity = *bytes;
+        *bytes                = configReadFault == MOCK_SNS_CONFIG_READ_WRONG_SIZE ? sizeof(int16) : sizeof(int32);
+        if (!result || capacity < *bytes) return k_ESteamNetworkingGetConfigValue_BufferTooSmall;
+        if (scope == k_ESteamNetworkingConfig_Global)
+        {
+            if (object) return k_ESteamNetworkingGetConfigValue_BadScopeObj;
+            return keyType == k_ESteamNetworkingConfig_Float ? ReadSetting(globalFloatConfig, key, 0.0f, result) : ReadSetting(globalInt32Config, key, int32(MOCK_SNS_DEFAULT_CONFIG_VALUE), result);
+        }
+        if (scope != k_ESteamNetworkingConfig_Connection || !sockets.connections.count(uint32_t(object))) return k_ESteamNetworkingGetConfigValue_BadScopeObj;
+        const Endpoint& connection = sockets.connections.at(uint32_t(object));
+        // Each layer overrides the one below it.
+        int32 effectiveValue = MOCK_SNS_DEFAULT_CONFIG_VALUE;
+        ReadSetting(globalInt32Config, key, effectiveValue, &effectiveValue);
+        if (auto listener = sockets.listenerConfig.find(connection.info.m_hListenSocket); listener != sockets.listenerConfig.end())
+            ReadSetting(listener->second, key, effectiveValue, &effectiveValue);
+        return ReadSetting(connection.config, key, effectiveValue, result);
     }
     void SetDebugOutputFunction(ESteamNetworkingSocketsDebugOutputType level, FSteamNetworkingSocketsDebugOutput function) override
     {
@@ -770,6 +840,8 @@ extern "C"
         interfaces.sockets = sockets != 0;
         interfaces.utils   = utils != 0;
     }
+    // fault is a MOCK_SNS_CONFIG_READ_* value that applies to every configuration read.
+    S_API void S_CALLTYPE MockHostSetSNSConfigReadFault(int fault) { configReadFault = fault; }
     // Sets the session's authentication status and diagnostics, which may fill Steam's buffer.
     S_API void S_CALLTYPE MockHostSetSNSAuthentication(int gameServer, int availability, const char* debug)
     {
