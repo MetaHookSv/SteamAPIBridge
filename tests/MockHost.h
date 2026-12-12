@@ -94,8 +94,17 @@ enum
     MOCK_SNS_MESSAGES,
     MOCK_SNS_HANDLES
 };
-// The value of an int32 SteamNetworkingSockets setting that nobody set.
+// The mock's own default for an int32 SteamNetworkingSockets setting that nobody set.
 enum
 {
     MOCK_SNS_DEFAULT_CONFIG_VALUE = 1024
+};
+// What MockHostSetSNSConfigReadFault makes GetConfigValue do: answer normally, not know the key,
+// or succeed with a value of the wrong type or size.
+enum
+{
+    MOCK_SNS_CONFIG_READ_OK          = 0,
+    MOCK_SNS_CONFIG_READ_UNKNOWN_KEY = 1,
+    MOCK_SNS_CONFIG_READ_WRONG_TYPE  = 2,
+    MOCK_SNS_CONFIG_READ_WRONG_SIZE  = 3
 };

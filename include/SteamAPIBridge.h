@@ -450,8 +450,8 @@ extern "C"
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetListenSocketConfigValue(SteamBridgeSNSListenSocketHandle listenSocket, SteamBridgeSNSConfigKey key, int32_t value);
     // Reads the value of an SB_SNS_CONFIG_* key that is in effect on the connection. *inherited is
     // nonzero when the connection did not set the key itself and the value comes from above it:
-    // the listen socket an incoming connection arrived on, the global configuration or Steam's
-    // default.
+    // the listen socket an incoming connection arrived on, then the SteamNetworkingSockets
+    // interface, the global configuration and Steam's default.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionConfigValue(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSConfigKey key, int32_t* value, uint32_t* inherited);
     // Only the SB_SNS_GLOBAL_CONFIG_* keys of the function's value type are accepted. They need a
     // running client or game server session. A session restart may reset them, so set them again
@@ -473,8 +473,9 @@ extern "C"
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSAddressToString(const SteamBridgeSNSAddress* address, uint32_t withPort, char* text, uint32_t capacity);
     // Parses an IP literal: a.b.c.d or a.b.c.d:port (stored as ::ffff:a.b.c.d), a bare IPv6
     // address, [ipv6] or [ipv6]:port. *hasPort is nonzero when the text names a port; otherwise the
-    // port is 0. Host names, scope IDs, spaces, IPv4 octets with leading zeros and ports above
-    // 65535 are SB_INVALID_ARGUMENT, and the outputs are then zero. Needs no session.
+    // port is 0. A bare IPv6 address is always the whole address, so a port needs brackets. Host
+    // names, scope IDs, spaces, IPv4 octets with leading zeros and ports above 65535 are
+    // SB_INVALID_ARGUMENT, and the outputs are then zero. Needs no session.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSAddressFromString(const char* text, SteamBridgeSNSAddress* address, uint32_t* hasPort);
     // Creates two connected endpoints in one session for local testing.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCreateSocketPair(uint32_t gameServer, SteamBridgeSNSConnectionHandle* first, SteamBridgeSNSConnectionHandle* second);

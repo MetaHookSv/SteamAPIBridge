@@ -162,9 +162,9 @@ SendRateMax, TimeoutInitial, TimeoutConnected and NagleTime. Other keys, includi
 IP_AllowWithoutAuth, callback settings and the FakePacket* settings, return
 `SB_INVALID_ARGUMENT`. `SNSGetConnectionConfigValue` reads the value of one of these keys
 that is in effect on a connection. Its `inherited` output is nonzero when the connection did
-not set the key itself: the value then comes from above it, the listen socket an incoming
-connection arrived on, the global configuration or Steam's default. A read Steam refuses
-returns `SB_FAILED`.
+not set the key itself: the value then comes from above it, in order the listen socket an
+incoming connection arrived on, the SteamNetworkingSockets interface, the global
+configuration and Steam's default. A read Steam refuses returns `SB_FAILED`.
 
 Network condition simulation is global in Steam, so `SNSSetGlobalConfigValueInt32` and
 `SNSSetGlobalConfigValueFloat` take no handle and apply to every connection of the process.
@@ -183,8 +183,9 @@ rules as `UserGetLaunchCommandLine`. `SNSAddressToString` formats a
 parses IP literals without a session: `a.b.c.d` and `a.b.c.d:port` (stored IPv4-mapped), a
 bare IPv6 address (`::` compression and a dotted IPv4 tail allowed), `[ipv6]` and
 `[ipv6]:port`. Its `hasPort` output tells whether the text named a port, so the caller can
-apply a default port; without one the port is zero. Host names, IPv6 scope IDs, spaces,
-IPv4 octets with leading zeros, an IPv6 address with a port but no brackets, and ports
+apply a default port; without one the port is zero. A bare IPv6 address is always read as
+the whole address (`2001:db8::1:443` ends in the group 443), so a port after IPv6 needs
+brackets. Host names, IPv6 scope IDs, spaces, IPv4 octets with leading zeros and ports
 above 65535 return `SB_INVALID_ARGUMENT` with zero outputs. Resolving host names is left to
 the caller.
 

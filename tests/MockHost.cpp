@@ -629,9 +629,10 @@ FSteamNetworkingSocketsDebugOutput debugOutput;
 // Global settings, which like Steam's belong to the process rather than to a session.
 std::map<int, int32> globalInt32Config;
 std::map<int, float> globalFloatConfig;
-// MockHostFailSNSConfigReads makes GetConfigValue report an unknown key.
-bool failConfigReads{};
+// A MOCK_SNS_CONFIG_READ_* value; MockHostSetSNSConfigReadFault sets it.
+int configReadFault = MOCK_SNS_CONFIG_READ_OK;
 // The fake packet percentages and jitter times are float; every other key the tests use is int32.
+// The float keys mirror the float cases of the bridge's IsAllowedGlobalConfigKey; change both.
 ESteamNetworkingConfigDataType ConfigType(ESteamNetworkingConfigValue key)
 {
     switch (key)
@@ -688,26 +689,34 @@ public:
             sockets.listenerConfig[uint32_t(object)][key] = forwarded.snsValue;
         return true;
     }
-    // A connection inherits what it did not set from its listen socket, then from the global
-    // settings, then from the defaults.
+    // Steam's contract: type may be NULL, and bytes receives the size the value needs, also when
+    // result is NULL or too small. A connection inherits what it did not set from its listen
+    // socket, then from the global settings, then from the defaults.
     ESteamNetworkingGetConfigValueResult GetConfigValue(ESteamNetworkingConfigValue key, ESteamNetworkingConfigScope scope, intptr_t object, ESteamNetworkingConfigDataType* type, void* result, size_t* bytes) override
     {
-        if (failConfigReads) return k_ESteamNetworkingGetConfigValue_BadValue;
-        *type = ConfigType(key);
-        if (*bytes < sizeof(int32)) return k_ESteamNetworkingGetConfigValue_BufferTooSmall;
-        *bytes = sizeof(int32);
+        if (configReadFault == MOCK_SNS_CONFIG_READ_UNKNOWN_KEY) return k_ESteamNetworkingGetConfigValue_BadValue;
+        const ESteamNetworkingConfigDataType keyType = ConfigType(key);
+        if (type)
+        {
+            const auto otherType = keyType == k_ESteamNetworkingConfig_Float ? k_ESteamNetworkingConfig_Int32 : k_ESteamNetworkingConfig_Float;
+            *type                = configReadFault == MOCK_SNS_CONFIG_READ_WRONG_TYPE ? otherType : keyType;
+        }
+        const size_t capacity = *bytes;
+        *bytes                = configReadFault == MOCK_SNS_CONFIG_READ_WRONG_SIZE ? sizeof(int16) : sizeof(int32);
+        if (!result || capacity < *bytes) return k_ESteamNetworkingGetConfigValue_BufferTooSmall;
         if (scope == k_ESteamNetworkingConfig_Global)
         {
             if (object) return k_ESteamNetworkingGetConfigValue_BadScopeObj;
-            return *type == k_ESteamNetworkingConfig_Float ? ReadSetting(globalFloatConfig, key, 0.0f, result) : ReadSetting(globalInt32Config, key, int32(MOCK_SNS_DEFAULT_CONFIG_VALUE), result);
+            return keyType == k_ESteamNetworkingConfig_Float ? ReadSetting(globalFloatConfig, key, 0.0f, result) : ReadSetting(globalInt32Config, key, int32(MOCK_SNS_DEFAULT_CONFIG_VALUE), result);
         }
         if (scope != k_ESteamNetworkingConfig_Connection || !sockets.connections.count(uint32_t(object))) return k_ESteamNetworkingGetConfigValue_BadScopeObj;
         const Endpoint& connection = sockets.connections.at(uint32_t(object));
-        int32           inherited  = MOCK_SNS_DEFAULT_CONFIG_VALUE;
-        ReadSetting(globalInt32Config, key, inherited, &inherited);
+        // Each layer overrides the one below it.
+        int32 effectiveValue = MOCK_SNS_DEFAULT_CONFIG_VALUE;
+        ReadSetting(globalInt32Config, key, effectiveValue, &effectiveValue);
         if (auto listener = sockets.listenerConfig.find(connection.info.m_hListenSocket); listener != sockets.listenerConfig.end())
-            ReadSetting(listener->second, key, inherited, &inherited);
-        return ReadSetting(connection.config, key, inherited, result);
+            ReadSetting(listener->second, key, effectiveValue, &effectiveValue);
+        return ReadSetting(connection.config, key, effectiveValue, result);
     }
     void SetDebugOutputFunction(ESteamNetworkingSocketsDebugOutputType level, FSteamNetworkingSocketsDebugOutput function) override
     {
@@ -831,8 +840,8 @@ extern "C"
         interfaces.sockets = sockets != 0;
         interfaces.utils   = utils != 0;
     }
-    // While fail is nonzero, every configuration read fails as if Steam did not know the key.
-    S_API void S_CALLTYPE MockHostFailSNSConfigReads(int fail) { failConfigReads = fail != 0; }
+    // fault is a MOCK_SNS_CONFIG_READ_* value that applies to every configuration read.
+    S_API void S_CALLTYPE MockHostSetSNSConfigReadFault(int fault) { configReadFault = fault; }
     // Sets the session's authentication status and diagnostics, which may fill Steam's buffer.
     S_API void S_CALLTYPE MockHostSetSNSAuthentication(int gameServer, int availability, const char* debug)
     {

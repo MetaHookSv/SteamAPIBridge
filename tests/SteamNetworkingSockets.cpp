@@ -16,7 +16,7 @@ using ForwardedFn           = const MockHostForwardedData*(S_CALLTYPE*)();
 using SendResultFn          = void(S_CALLTYPE*)(int);
 using SetInterfacesFn       = void(S_CALLTYPE*)(int, int, int);
 using SetAuthenticationFn   = void(S_CALLTYPE*)(int, int, const char*);
-using FailConfigReadsFn     = void(S_CALLTYPE*)(int);
+using ConfigReadFaultFn     = void(S_CALLTYPE*)(int);
 struct Fixture
 {
     StatFn              stat;
@@ -24,13 +24,15 @@ struct Fixture
     SendResultFn        sendResult;
     SetInterfacesFn     setInterfaces;
     SetAuthenticationFn setAuthentication;
-    FailConfigReadsFn   failConfigReads;
+    ConfigReadFaultFn   configReadFault;
 };
 constexpr uint64_t ServerCapabilities = SB_SNS_CAP_IP_LISTEN | SB_SNS_CAP_IPV6 | SB_SNS_CAP_REAL_TIME_STATUS | SB_SNS_CAP_TRANSPORT_AUTHENTICATION | SB_SNS_CAP_FAKE_NETWORK;
 constexpr uint64_t ClientCapabilities = ServerCapabilities | SB_SNS_CAP_IP_CONNECT;
 constexpr uint32_t UnknownRole        = 2;
 // Arguments of MockHostSetSNSInterfaces.
 constexpr int Missing = 0, Present = 1;
+// The ways Steam can fail a configuration read; each one is a runtime failure.
+constexpr int ConfigReadFaults[] = {MOCK_SNS_CONFIG_READ_UNKNOWN_KEY, MOCK_SNS_CONFIG_READ_WRONG_TYPE, MOCK_SNS_CONFIG_READ_WRONG_SIZE};
 struct Events
 {
     SteamBridgeSNSEvent last{};
@@ -83,13 +85,15 @@ void CheckConnectionConfigValue(SteamBridgeSNSConnectionHandle connection, Steam
 // connection from its listen socket.
 void CheckConfigReadback(const Fixture& f, SteamBridgeSNSListenSocketHandle listenSocket, SteamBridgeSNSConnectionHandle out, SteamBridgeSNSConnectionHandle in)
 {
-    constexpr int key = SB_SNS_CONFIG_SEND_RATE_MIN;
+    constexpr int     key             = SB_SNS_CONFIG_SEND_RATE_MIN;
+    constexpr int32_t ListenerValue   = 2048;
+    constexpr int32_t ConnectionValue = 4096;
     CheckConnectionConfigValue(in, key, SB_OK, MOCK_SNS_DEFAULT_CONFIG_VALUE, 1);
-    assert(SB_OK == SteamBridge_SNSSetListenSocketConfigValue(listenSocket, key, 2048));
-    CheckConnectionConfigValue(in, key, SB_OK, 2048, 1);
+    assert(SB_OK == SteamBridge_SNSSetListenSocketConfigValue(listenSocket, key, ListenerValue));
+    CheckConnectionConfigValue(in, key, SB_OK, ListenerValue, 1);
     CheckConnectionConfigValue(out, key, SB_OK, MOCK_SNS_DEFAULT_CONFIG_VALUE, 1);
-    assert(SB_OK == SteamBridge_SNSSetConnectionConfigValue(in, key, 4096));
-    CheckConnectionConfigValue(in, key, SB_OK, 4096, 0);
+    assert(SB_OK == SteamBridge_SNSSetConnectionConfigValue(in, key, ConnectionValue));
+    CheckConnectionConfigValue(in, key, SB_OK, ConnectionValue, 0);
     CheckConnectionConfigValue(in, SB_SNS_CONFIG_SEND_BUFFER_SIZE, SB_OK, MOCK_SNS_DEFAULT_CONFIG_VALUE, 1);
 
     // Keys outside the whitelist, other kinds of handles and missing outputs are refused.
@@ -102,10 +106,12 @@ void CheckConfigReadback(const Fixture& f, SteamBridgeSNSListenSocketHandle list
     assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionConfigValue(in, key, nullptr, &inherited));
     assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionConfigValue(in, key, &value, nullptr));
 
-    // A read Steam refuses is a runtime failure.
-    f.failConfigReads(1);
-    CheckConnectionConfigValue(in, key, SB_FAILED, 0, 0);
-    f.failConfigReads(0);
+    for (int fault : ConfigReadFaults)
+    {
+        f.configReadFault(fault);
+        CheckConnectionConfigValue(in, key, SB_FAILED, 0, 0);
+    }
+    f.configReadFault(MOCK_SNS_CONFIG_READ_OK);
 }
 void Send(SteamBridgeSNSConnectionHandle connection, const std::vector<char>& data, int flags, int64_t expected)
 {
@@ -174,41 +180,55 @@ struct Scenario
     // Leases each side keeps after Exchange; they outlive the session shutdowns below.
     SteamBridgeSNSLease clientLease{}, serverLease{};
 };
+template <class T> using GlobalConfigGetter = SteamBridgeStatus(STEAMBRIDGE_CALL*)(SteamBridgeSNSGlobalConfigKey, T*);
+template <class T> void CheckGlobalConfigValue(GlobalConfigGetter<T> get, SteamBridgeSNSGlobalConfigKey key, SteamBridgeStatus expectedResult, T expectedValue)
+{
+    T value = T(-1);
+    assert(expectedResult == get(key, &value) && expectedValue == value);
+}
 void CheckGlobalInt32(SteamBridgeSNSGlobalConfigKey key, SteamBridgeStatus expectedResult, int32_t expectedValue)
 {
-    int32_t value = -1;
-    assert(expectedResult == SteamBridge_SNSGetGlobalConfigValueInt32(key, &value) && expectedValue == value);
+    CheckGlobalConfigValue(SteamBridge_SNSGetGlobalConfigValueInt32, key, expectedResult, expectedValue);
 }
 void CheckGlobalFloat(SteamBridgeSNSGlobalConfigKey key, SteamBridgeStatus expectedResult, float expectedValue)
 {
-    float value = -1.0f;
-    assert(expectedResult == SteamBridge_SNSGetGlobalConfigValueFloat(key, &value) && expectedValue == value);
+    CheckGlobalConfigValue(SteamBridge_SNSGetGlobalConfigValueFloat, key, expectedResult, expectedValue);
 }
+// Every key gets a value of its own and is read back after all are set, so reading the wrong key
+// shows.
 void CheckGlobalConfig(const Fixture& f)
 {
-    const auto global = int(k_ESteamNetworkingConfig_Global);
-    for (int key : {SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_RECV, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_TIME,
-                    SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_TIME_MAX})
+    const auto        global          = int(k_ESteamNetworkingConfig_Global);
+    constexpr int32_t FirstInt32Value = 250;
+    constexpr float   FirstFloatValue = 12.5f;
+    const int         int32Keys[]     = {SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_RECV, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_TIME,
+                                         SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_TIME_MAX};
+    const int         floatKeys[]     = {SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_SEND, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_RECV, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_SEND,
+                                         SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_RECV, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_SEND, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_RECV,
+                                         SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_AVG, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_MAX, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_PCT,
+                                         SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_AVG, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_MAX, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_PCT};
+    for (int i = 0; i < int(std::size(int32Keys)); ++i)
     {
-        assert(SB_OK == SteamBridge_SNSSetGlobalConfigValueInt32(key, 250));
+        const int key = int32Keys[i];
+        assert(SB_OK == SteamBridge_SNSSetGlobalConfigValueInt32(key, FirstInt32Value + i));
         assert(key == f.forwarded()->snsKey && global == f.forwarded()->snsScope && k_ESteamNetworkingConfig_Int32 == f.forwarded()->snsType);
-        assert(250 == f.forwarded()->snsValue);
+        assert(FirstInt32Value + i == f.forwarded()->snsValue);
         assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetGlobalConfigValueFloat(key, 1.0f));
-        CheckGlobalInt32(key, SB_OK, 250);
         CheckGlobalFloat(key, SB_INVALID_ARGUMENT, 0.0f);
     }
-    for (int key : {SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_SEND, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_RECV, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_SEND,
-                    SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_RECV, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_SEND, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_DUP_RECV,
-                    SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_AVG, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_MAX, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_SEND_PCT,
-                    SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_AVG, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_MAX, SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_PCT})
+    for (int i = 0; i < int(std::size(floatKeys)); ++i)
     {
-        assert(SB_OK == SteamBridge_SNSSetGlobalConfigValueFloat(key, 12.5f));
+        const int key = floatKeys[i];
+        assert(SB_OK == SteamBridge_SNSSetGlobalConfigValueFloat(key, FirstFloatValue + float(i)));
         assert(key == f.forwarded()->snsKey && global == f.forwarded()->snsScope && k_ESteamNetworkingConfig_Float == f.forwarded()->snsType);
-        assert(12.5f == f.forwarded()->snsFloatValue);
+        assert(FirstFloatValue + float(i) == f.forwarded()->snsFloatValue);
         assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetGlobalConfigValueInt32(key, 1));
-        CheckGlobalFloat(key, SB_OK, 12.5f);
         CheckGlobalInt32(key, SB_INVALID_ARGUMENT, 0);
     }
+    for (int i = 0; i < int(std::size(int32Keys)); ++i)
+        CheckGlobalInt32(int32Keys[i], SB_OK, FirstInt32Value + i);
+    for (int i = 0; i < int(std::size(floatKeys)); ++i)
+        CheckGlobalFloat(floatKeys[i], SB_OK, FirstFloatValue + float(i));
     // Connection settings are not global settings.
     assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetGlobalConfigValueInt32(SB_SNS_CONFIG_SEND_BUFFER_SIZE, 1));
     assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetGlobalConfigValueFloat(SB_SNS_CONFIG_SEND_BUFFER_SIZE, 1.0f));
@@ -217,11 +237,13 @@ void CheckGlobalConfig(const Fixture& f)
     assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetGlobalConfigValueInt32(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, nullptr));
     assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetGlobalConfigValueFloat(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_SEND, nullptr));
 
-    // A read Steam refuses is a runtime failure.
-    f.failConfigReads(1);
-    CheckGlobalInt32(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, SB_FAILED, 0);
-    CheckGlobalFloat(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_SEND, SB_FAILED, 0.0f);
-    f.failConfigReads(0);
+    for (int fault : ConfigReadFaults)
+    {
+        f.configReadFault(fault);
+        CheckGlobalInt32(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, SB_FAILED, 0);
+        CheckGlobalFloat(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LOSS_SEND, SB_FAILED, 0.0f);
+    }
+    f.configReadFault(MOCK_SNS_CONFIG_READ_OK);
 }
 void CheckDetailedStatus(const Scenario& s)
 {
@@ -285,6 +307,8 @@ void CheckAddressParsing()
     CheckParsedAddress("[::]:1", WithPort(SteamBridgeSNSAddress{}, 1), 1);
     CheckParsedAddress("1::", {{0, 1}, 0}, 0);
     CheckParsedAddress("1:2:3:4:5:6:7::", {{0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 0}, 0}, 0);
+    // A bare IPv6 address has no port: the last group is 443, not a port.
+    CheckParsedAddress("2001:db8::1:443", {{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x04, 0x43}, 0}, 0);
 
     for (const char* text : {"", " 192.0.2.1", "192.0.2.1 ", "192.0.2", "192.0.2.1.5", "192.0.2.256", "192.0.2.01", "192.0.2.1:", "192.0.2.1:65536",
                              "192.0.2.1:-1", "192.0.2.1:+1", "192.0.2.1:270150", "192.0.2.1:27015:1", "localhost", "[192.0.2.1]:27015", "2001:db8::1:27015x",
@@ -570,6 +594,9 @@ void CheckClientAndServer(const Fixture& f, const char* runtime)
     StartServer();
     CheckCapabilities(Client, SB_OK, ClientCapabilities);
     CheckCapabilities(Server, SB_OK, ServerCapabilities);
+    // Nothing set these yet, so they read the defaults.
+    CheckGlobalInt32(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_REORDER_TIME, SB_OK, MOCK_SNS_DEFAULT_CONFIG_VALUE);
+    CheckGlobalFloat(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_PCT, SB_OK, 0.0f);
     CheckBadArguments();
     CheckAuthenticationRoleIsolation(f);
     CheckAuthenticationRetry(f);
@@ -686,8 +713,8 @@ int main(int argc, char** argv)
     assert(module);
     Fixture f{platform::Resolve<StatFn>(module, "MockHostStat"), platform::Resolve<ForwardedFn>(module, "MockHostForwarded"),
               platform::Resolve<SendResultFn>(module, "MockHostSetSNSSendResult"), platform::Resolve<SetInterfacesFn>(module, "MockHostSetSNSInterfaces"),
-              platform::Resolve<SetAuthenticationFn>(module, "MockHostSetSNSAuthentication"), platform::Resolve<FailConfigReadsFn>(module, "MockHostFailSNSConfigReads")};
-    assert(f.stat && f.forwarded && f.sendResult && f.setInterfaces && f.setAuthentication && f.failConfigReads);
+              platform::Resolve<SetAuthenticationFn>(module, "MockHostSetSNSAuthentication"), platform::Resolve<ConfigReadFaultFn>(module, "MockHostSetSNSConfigReadFault")};
+    assert(f.stat && f.forwarded && f.sendResult && f.setInterfaces && f.setAuthentication && f.configReadFault);
     CheckAddressParsing();
     RunCapabilities(f, argv[1]);
     SteamBridgeSNSAddress ipv4{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1}, 27015};
