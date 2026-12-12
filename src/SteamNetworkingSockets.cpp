@@ -1,9 +1,11 @@
 #include "SteamNetworkingSockets.h"
+#include "AddressText.h"
 #include <SteamAPIBridge.h>
 #include <steam/steam_api.h>
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -278,6 +280,31 @@ SteamBridgeStatus SetGlobalConfigValue(SteamBridgeSNSGlobalConfigKey key, ESteam
     ISteamNetworkingUtils* utils = AnyUtils();
     if (!utils) return SB_UNAVAILABLE;
     return utils->SetConfigValue(ESteamNetworkingConfigValue(key), k_ESteamNetworkingConfig_Global, 0, type, value) ? SB_OK : SB_FAILED;
+}
+// The value of key in effect at the scope, which must be of type T. inherited tells whether the
+// scope did not set it itself. value is written only on success.
+template <class T> SteamBridgeStatus ReadConfigValue(ISteamNetworkingUtils& utils, ESteamNetworkingConfigScope scope, intptr_t object, int32_t key, T& value, bool& inherited)
+{
+    static_assert(std::is_same_v<T, int32_t> || std::is_same_v<T, float>);
+    constexpr auto                 expectedType = std::is_same_v<T, float> ? k_ESteamNetworkingConfig_Float : k_ESteamNetworkingConfig_Int32;
+    T                              read{};
+    size_t                         bytes = sizeof(read);
+    ESteamNetworkingConfigDataType type{};
+    const auto                     result = utils.GetConfigValue(ESteamNetworkingConfigValue(key), scope, object, &type, &read, &bytes);
+    if (result != k_ESteamNetworkingGetConfigValue_OK && result != k_ESteamNetworkingGetConfigValue_OKInherited) return SB_FAILED;
+    if (type != expectedType || bytes != sizeof(read)) return SB_FAILED;
+    value     = read;
+    inherited = result == k_ESteamNetworkingGetConfigValue_OKInherited;
+    return SB_OK;
+}
+// Reads an allowed global key of type T into value, which the caller has zeroed.
+template <class T> SteamBridgeStatus GetGlobalConfigValue(SteamBridgeSNSGlobalConfigKey key, ESteamNetworkingConfigDataType type, T& value)
+{
+    if (!IsAllowedGlobalConfigKey(key, type)) return SB_INVALID_ARGUMENT;
+    ISteamNetworkingUtils* utils = AnyUtils();
+    if (!utils) return SB_UNAVAILABLE;
+    bool inherited = false;
+    return ReadConfigValue(*utils, k_ESteamNetworkingConfig_Global, 0, key, value, inherited);
 }
 
 // Gives an incoming connection a public handle. Only a live connection that is just arriving
@@ -607,6 +634,21 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetListenSocketConfigValue(Ste
     });
 }
 
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionConfigValue(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSConfigKey key, int32_t* value, uint32_t* inherited)
+{
+    if (!value || !inherited) return SB_INVALID_ARGUMENT;
+    *value     = 0;
+    *inherited = 0;
+    if (!IsAllowedConfigKey(key)) return SB_INVALID_ARGUMENT;
+    return WithConnection(connection, [&](Session& session, uint32_t native) -> SteamBridgeStatus {
+        if (!session.utils) return SB_UNAVAILABLE;
+        bool       isInherited = false;
+        const auto status      = ReadConfigValue(*session.utils, k_ESteamNetworkingConfig_Connection, intptr_t(native), key, *value, isInherited);
+        *inherited             = isInherited;
+        return status;
+    });
+}
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetGlobalConfigValueInt32(SteamBridgeSNSGlobalConfigKey key, int32_t value)
 {
     return SetGlobalConfigValue(key, k_ESteamNetworkingConfig_Int32, &value);
@@ -615,6 +657,20 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetGlobalConfigValueInt32(Stea
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetGlobalConfigValueFloat(SteamBridgeSNSGlobalConfigKey key, float value)
 {
     return SetGlobalConfigValue(key, k_ESteamNetworkingConfig_Float, &value);
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetGlobalConfigValueInt32(SteamBridgeSNSGlobalConfigKey key, int32_t* value)
+{
+    if (!value) return SB_INVALID_ARGUMENT;
+    *value = 0;
+    return GetGlobalConfigValue(key, k_ESteamNetworkingConfig_Int32, *value);
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetGlobalConfigValueFloat(SteamBridgeSNSGlobalConfigKey key, float* value)
+{
+    if (!value) return SB_INVALID_ARGUMENT;
+    *value = 0;
+    return GetGlobalConfigValue(key, k_ESteamNetworkingConfig_Float, *value);
 }
 
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetDetailedConnectionStatus(SteamBridgeSNSConnectionHandle connection, char* text, uint32_t capacity, uint32_t* bytes)
@@ -650,6 +706,17 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSAddressToString(const SteamBri
     ISteamNetworkingUtils* utils = AnyUtils();
     if (!utils) return SB_UNAVAILABLE;
     utils->SteamNetworkingIPAddr_ToString(ToNative(*address), text, capacity, withPort != 0);
+    return SB_OK;
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSAddressFromString(const char* text, SteamBridgeSNSAddress* address, uint32_t* hasPort)
+{
+    if (!address || !hasPort) return SB_INVALID_ARGUMENT;
+    *address       = {};
+    *hasPort       = 0;
+    bool portGiven = false;
+    if (!text || !sns::ParseAddress(text, *address, portGiven)) return SB_INVALID_ARGUMENT;
+    *hasPort = portGiven;
     return SB_OK;
 }
 

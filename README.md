@@ -160,21 +160,33 @@ behavior of shutting down an active server first.
 for SendBufferSize, RecvBufferSize, RecvBufferMessages, RecvMaxMessageSize, SendRateMin,
 SendRateMax, TimeoutInitial, TimeoutConnected and NagleTime. Other keys, including
 IP_AllowWithoutAuth, callback settings and the FakePacket* settings, return
-`SB_INVALID_ARGUMENT`.
+`SB_INVALID_ARGUMENT`. `SNSGetConnectionConfigValue` reads the value of one of these keys
+that is in effect on a connection. Its `inherited` output is nonzero when the connection did
+not set the key itself: the value then comes from above it, the listen socket an incoming
+connection arrived on, the global configuration or Steam's default. A read Steam refuses
+returns `SB_FAILED`.
 
 Network condition simulation is global in Steam, so `SNSSetGlobalConfigValueInt32` and
 `SNSSetGlobalConfigValueFloat` take no handle and apply to every connection of the process.
 They accept only the `SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_*` keys of their value type: the
 Lag, Reorder_Time and Dup_TimeMax keys are Int32, the Loss, Reorder, Dup and Jitter
 percentages and times are Float. They need a running client or game server session; set
-them again after a session restarts.
+them again after a session restarts. `SNSGetGlobalConfigValueInt32` and
+`SNSGetGlobalConfigValueFloat` read the value in effect, Steam's default until it is set,
+with the same keys, types and session requirement.
 
 For diagnostics, `SNSSetConnectionName` names a connection in Steam's output and
 `SNSGetDetailedConnectionStatus` copies Steam's multi-line statistics with the same sizing
 rules as `UserGetLaunchCommandLine`. `SNSAddressToString` formats a
 `SteamBridgeSNSAddress` through Steam into a buffer of at least
-`SB_SNS_ADDRESS_STRING_BYTES`; it also needs a running session. Resolving host names is
-left to the caller.
+`SB_SNS_ADDRESS_STRING_BYTES`; it also needs a running session. `SNSAddressFromString`
+parses IP literals without a session: `a.b.c.d` and `a.b.c.d:port` (stored IPv4-mapped), a
+bare IPv6 address (`::` compression and a dotted IPv4 tail allowed), `[ipv6]` and
+`[ipv6]:port`. Its `hasPort` output tells whether the text named a port, so the caller can
+apply a default port; without one the port is zero. Host names, IPv6 scope IDs, spaces,
+IPv4 octets with leading zeros, an IPv6 address with a port but no brackets, and ports
+above 65535 return `SB_INVALID_ARGUMENT` with zero outputs. Resolving host names is left to
+the caller.
 
 `SNSGetCapabilities` writes the `SB_SNS_CAP_*` bits of the session `gameServer` selects,
 so a host can learn before negotiating a connection what the session supports. A bit
@@ -254,7 +266,9 @@ forwarding, stream events, context isolation, cancellation and reentrant destruc
 `SteamBridge.SteamNetworkingSockets` exercises IPv4-mapped and IPv6 connections
 between mock client and server sessions, callback routing, bidirectional batched
 delivery, lease lifetime, send failures, configuration, global network simulation
-settings, diagnostics text, address formatting, status fields and session restart. It also
+settings and their read-back with inheritance, diagnostics text, address formatting and
+parsing (IPv4, IPv4-mapped and IPv6 forms, bracketed ports, round trips through formatting,
+malformed text and out-of-range ports), status fields and session restart. It also
 checks capabilities and transport authentication for a client only, a dedicated server and
 both sessions, with SteamNetworkingSockets or the networking utilities missing, through
 authentication failure and retry, and across shutdown and restart. Fixtures never initialize the real Steam client or make network requests.

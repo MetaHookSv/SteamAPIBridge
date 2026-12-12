@@ -94,3 +94,8 @@ enum
     MOCK_SNS_MESSAGES,
     MOCK_SNS_HANDLES
 };
+// The value of an int32 SteamNetworkingSockets setting that nobody set.
+enum
+{
+    MOCK_SNS_DEFAULT_CONFIG_VALUE = 1024
+};
