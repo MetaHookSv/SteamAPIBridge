@@ -67,13 +67,14 @@ A missing runtime or export returns `SB_UNAVAILABLE`, and a failed client initia
 both leave the runtime unloaded. A dedicated server passes `initializeClient = 0` and
 only uses the game server functions.
 
-* Client: game connection tickets (`InitiateGameConnection_DEPRECATED`), SteamID,
-  persona name, app subscription, current game language, low violence, launch command line and voice
+* Client: game connection tickets (`InitiateGameConnection_DEPRECATED`), session tickets
+  (`GetAuthSessionTicket`, `CancelAuthTicket`), SteamID, persona name, app subscription, current game language, low violence, launch command line and voice
   (User023, Friends018, Apps009). Missing interfaces make the corresponding calls return
   `SB_UNAVAILABLE`.
 * Game server (`SteamBridge_ServerInit`): GameServer015 logon, server rules and
   heartbeats, ticket authentication (`SendUserConnectAndAuthenticate_DEPRECATED`),
-  bots and shared-socket master server packets. The interface version list matches
+  authentication sessions (`BeginAuthSession`, `EndAuthSession`), bots and shared-socket
+  master server packets. The interface version list matches
   `SteamGameServer_InitEx`.
 * FakeIP: fake UDP ports (`CreateFakeUDPPort`, SteamNetworkingSockets013) on the client or
   the game server session, the game server's FakeIP request (`BeginAsyncRequestFakeIP`,
@@ -92,11 +93,11 @@ only uses the game server functions.
   add and remove. Friends018: a user's persona name, game, relationship and avatar image handles;
   Utils011: the size and RGBA pixels of those images; Apps009: VAC ban status.
 * Events: ClientGameServerDeny, GameServerChangeRequested, GameOverlayActivated,
-  NewUrlLaunchParameters and GameRichPresenceJoinRequested reach the client callback
-  during `SteamBridge_HostRunCallbacks`, and FavoritesListChanged and PersonaStateChange
-  the separate matchmaking callback; SteamServersConnected,
-  SteamServerConnectFailure, GSPolicyResponse, GSClientApprove/Deny/Kick and
-  SteamNetworkingFakeIPResult reach the server callback during
+  NewUrlLaunchParameters, GameRichPresenceJoinRequested and GetAuthSessionTicketResponse
+  reach the client callback during `SteamBridge_HostRunCallbacks`, and FavoritesListChanged
+  and PersonaStateChange the separate matchmaking callback; SteamServersConnected,
+  SteamServerConnectFailure, GSPolicyResponse, GSClientApprove/Deny/Kick,
+  SteamNetworkingFakeIPResult and ValidateAuthTicketResponse reach the server callback during
   `SteamBridge_ServerRunCallbacks`. Fields are copied out of
   Steam's payloads; IP addresses and ports pass through unchanged.
 * Crash reporting: `SteamBridge_HostUseBreakpadCrashHandler` installs Steam's Breakpad
@@ -114,6 +115,54 @@ may call `SteamBridge_HostShutdown` or `SteamBridge_ServerShutdown`; the shutdow
 after the native dispatcher returns. `SteamBridge_HostShutdown` shuts down an active
 game server first. Plugin contexts may use the runtime that host mode loaded; destroy
 them before `SteamBridge_HostShutdown`.
+
+### Session tickets
+
+Session tickets authenticate a player to a game server by SteamID. They serve routes where
+the IPv4-bound ticket of `UserInitiateGameConnection` cannot be used, such as IPv6 or
+SteamNetworkingSockets connections without a real peer address; IPv4 keeps the legacy
+ticket.
+
+* `UserGetAuthSessionTicket(serverSteamID, ...)` binds every ticket to the game server's
+  SteamID (`SteamNetworkingIdentity`); an invalid SteamID is `SB_INVALID_ARGUMENT`, so the
+  bridge never issues a ticket another server could use. Pass a buffer of
+  `SB_AUTH_TICKET_BYTES`; Steam cannot report the size a ticket needs. The ticket gets a
+  bridge handle that is never reused, not even after a restart, because Steam's native
+  handles restart with the client session.
+* `SB_CLIENT_AUTH_TICKET_RESPONSE` reports `GetAuthSessionTicketResponse_t` for a ticket the
+  client has not cancelled, with its handle and the Steam `EResult`; a response for a
+  cancelled ticket is dropped.
+* `UserCancelAuthTicket` cancels a ticket once; cancelling it again, also after the client
+  session shut down, is harmless. Client shutdown cancels the tickets still held.
+* `ServerBeginAuthSession` returns Steam's `EBeginAuthSessionResult` (`SB_AUTH_SESSION_NOT_ASKED`
+  when Steam was not called); only `k_EBeginAuthSessionResultOK` opens a session. A rejected
+  ticket for a player whose session is open, such as a duplicate, leaves that session open.
+* `SB_SERVER_AUTH_SESSION_RESPONSE` copies `ValidateAuthTicketResponse_t` (SteamID, owner
+  SteamID and `EAuthSessionResponse`) while the player's session is open. Steam answers
+  once a ticket is verified and again whenever the verdict changes, for example a VAC ban
+  or a cancelled ticket. A response after `ServerEndAuthSession` is dropped.
+* `ServerEndAuthSession` ends an open session once; ending one that is not open is harmless.
+  Game server shutdown ends the sessions still open.
+
+A host should use them in this order:
+
+1. Client: take a new ticket for each connection attempt, bound to the server SteamID that
+   the server's challenge reply named, and send it with the connect request without waiting
+   for `SB_CLIENT_AUTH_TICKET_RESPONSE`. A failed response ends the attempt without falling
+   back to a weaker authentication. Cancel the ticket when the attempt ends, the connection
+   closes or the client falls back to another route.
+2. Server: a nonzero `peerSteamID` in a SteamNetworkingSockets connection's info is a SteamID
+   that Steam authenticated, because the bridge does not let a host accept unauthenticated
+   connections (`IP_AllowWithoutAuth` is not a key it sets). The SteamID in the connect
+   request must then equal it. Then call `ServerBeginAuthSession`. On
+   `k_EBeginAuthSessionResultDuplicateRequest`, apply the server's policy for a player who
+   reconnects: drop the old slot, end its session, and begin again once.
+3. A successful begin does not admit the player. Let the player enter the game only after
+   `SB_SERVER_AUTH_SESSION_RESPONSE` reports `k_EAuthSessionResponseOK`, and time out
+   otherwise. A later response other than OK removes the player. Check bans against both
+   `steamID` and `ownerSteamID`.
+4. End the session when the player leaves. Players authenticated with the legacy ticket
+   still leave through `ServerSendUserDisconnect`, so record which kind each player used.
 
 ### SteamNetworkingSockets IP transport
 
@@ -195,7 +244,8 @@ states only that the bridge and the running session provide the functions; wheth
 can be advertised still depends on the listen socket result and the authentication status.
 Both sessions report IP listen, IPv6, real-time status and transport authentication; only
 the client reports IP connect. Fake network simulation is reported while any session has
-the networking utilities. P2P, SDR and session tickets are not implemented, so their bits
+the networking utilities. Session tickets are reported for the client when Steam provides
+`ISteamUser`, and always for the game server. P2P and SDR are not implemented, so their bits
 stay clear. A session that is not running, or that Steam gave no SteamNetworkingSockets,
 returns `SB_UNAVAILABLE` with zero capabilities.
 
@@ -254,7 +304,11 @@ fixture runtime: client initialization failure and retry, connection tickets, ap
 subscription, game language (including truncation and a missing language), low violence,
 launch command line (size probing, truncation, empty and invalid arguments), voice
 capture/decoding and non-OK voice results, client and game server event translation
-and dispatcher separation, deferred shutdown from callbacks, game server setters and
+and dispatcher separation, session tickets (binding to the server SteamID, Steam's
+response, refused and empty tickets, cancellation, late responses, cancellation at shutdown
+and handles that survive a restart while Steam reuses its own) and authentication sessions
+(synchronous rejection, verdicts and their changes, duplicates, ending, late verdicts and
+ending at shutdown), deferred shutdown from callbacks, game server setters and
 authentication, packets, dedicated (server-only) sessions, and FakeIP ports: datagram
 send results, delivery and dropping, cleanup, session-owned port destruction, the game
 server's FakeIP request and result event, diagnostics forwarding, and server browsing:
@@ -276,10 +330,13 @@ authentication failure and retry, and across shutdown and restart. Fixtures neve
 
 Two manual tools are built but not run by CTest. `SteamBridgeLoadSmoke` (Windows)
 accepts real Steam DLL and consumer DLL paths for loader-only checks.
-`SteamBridgeHostSmoke <runtime> [seconds]` needs a running, logged-in Steam client and
+`SteamBridgeHostSmoke <runtime> [seconds] [session]` needs a running, logged-in Steam client and
 `steam_appid.txt` in the working directory: it initializes the client, logs a game
 server on anonymously, authenticates the client's ticket and exits zero on
-GSClientApprove. Neither validates screenshot submission, real HTTP traffic, FakeIP
+GSClientApprove. With `session` it authenticates with a session ticket bound to the game
+server instead, then with one bound to another server SteamID, and exits zero when Steam
+accepts the first and refuses the second
+(`k_EAuthSessionResponseAuthTicketNetworkIdentityFailure` or a rejected begin). Neither validates screenshot submission, real HTTP traffic, FakeIP
 traffic over the Steam relay, engine hooks or gameplay; those require running each target
 game (FakeIP traffic also needs a second Steam account).
 

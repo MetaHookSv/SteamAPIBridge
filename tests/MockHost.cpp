@@ -20,6 +20,9 @@ int                         shutdowns, serverShutdowns;
 bool                        serverInitialized, clientInitialized;
 MockHostForwardedData       forwarded;
 std::vector<CCallbackBase*> callbacks;
+// MockHostSetAuthTicket and MockHostSetBeginAuthSession control session tickets.
+int                     authTicketMode         = MOCK_AUTH_TICKET_ISSUE;
+EBeginAuthSessionResult beginAuthSessionResult = k_EBeginAuthSessionResultOK;
 struct Queued
 {
     int               id;
@@ -64,7 +67,27 @@ public:
         std::memcpy(blob, "tick", 4);
         return 4;
     }
-    void         TerminateGameConnection_DEPRECATED(uint32 ip, uint16) override { forwarded.terminated = ip; }
+    void TerminateGameConnection_DEPRECATED(uint32 ip, uint16) override { forwarded.terminated = ip; }
+    // Native ticket handles restart with each client session, so a later session reuses them.
+    HAuthTicket lastTicket{};
+    HAuthTicket GetAuthSessionTicket(void* ticket, int max, uint32* bytes, const SteamNetworkingIdentity* server) override
+    {
+        forwarded.ticketServerSteamID = server ? server->GetSteamID64() : 0;
+        *bytes                        = 0;
+        if (authTicketMode == MOCK_AUTH_TICKET_REFUSE || max < MOCK_AUTH_TICKET_BYTES) return k_HAuthTicketInvalid;
+        if (authTicketMode == MOCK_AUTH_TICKET_ISSUE)
+        {
+            std::memcpy(ticket, MockAuthTicket, MOCK_AUTH_TICKET_BYTES);
+            *bytes = MOCK_AUTH_TICKET_BYTES;
+        }
+        forwarded.issuedTicket = ++lastTicket;
+        return lastTicket;
+    }
+    void CancelAuthTicket(HAuthTicket ticket) override
+    {
+        ++forwarded.ticketsCancelled;
+        forwarded.cancelledTicket = ticket;
+    }
     EVoiceResult GetAvailableVoice(uint32* bytes, uint32*, uint32) override
     {
         *bytes = 3;
@@ -281,6 +304,22 @@ public:
         forwarded.authBytes = bytes;
         *id                 = CSteamID(uint64(76561198000000002));
         return bytes != 1;
+    }
+    // Players with an authentication session; Steam refuses a second one as a duplicate.
+    std::set<uint64>        authSessions;
+    EBeginAuthSessionResult BeginAuthSession(const void*, int bytes, CSteamID player) override
+    {
+        forwarded.beganSteamID = player.ConvertToUint64();
+        forwarded.beganBytes   = uint32_t(bytes);
+        if (authSessions.contains(player.ConvertToUint64())) return k_EBeginAuthSessionResultDuplicateRequest;
+        if (beginAuthSessionResult == k_EBeginAuthSessionResultOK) authSessions.insert(player.ConvertToUint64());
+        return beginAuthSessionResult;
+    }
+    void EndAuthSession(CSteamID player) override
+    {
+        ++forwarded.sessionsEnded;
+        forwarded.endedSteamID = player.ConvertToUint64();
+        authSessions.erase(player.ConvertToUint64());
     }
     int GetNextOutgoingPacket(void* out, int max, uint32* ip, uint16* port) override
     {
@@ -760,6 +799,7 @@ extern "C"
         clientInitialized  = false;
         clientSockets.next = 0;
         clientSockets.ResetAuthentication();
+        user.lastTicket = 0;
         ++shutdowns;
     }
     S_API void S_CALLTYPE SteamAPI_RunCallbacks()
@@ -798,6 +838,7 @@ extern "C"
         serverInitialized  = false;
         serverSockets.next = 0;
         serverSockets.ResetAuthentication();
+        server.authSessions.clear();
         ++serverShutdowns;
     }
     S_API void S_CALLTYPE       SteamGameServer_RunCallbacks() { Dispatch(true); }
@@ -851,6 +892,10 @@ extern "C"
     }
     S_API void S_CALLTYPE MockHostSetFailInit(int value) { failInit = value; }
     S_API void S_CALLTYPE MockHostSetVoiceResult(int value) { voiceResult = value; }
+    // mode is a MOCK_AUTH_TICKET_* value for the following GetAuthSessionTicket calls.
+    S_API void S_CALLTYPE MockHostSetAuthTicket(int mode) { authTicketMode = mode; }
+    // The EBeginAuthSessionResult of the following BeginAuthSession calls that are not duplicates.
+    S_API void S_CALLTYPE MockHostSetBeginAuthSession(int result) { beginAuthSessionResult = EBeginAuthSessionResult(result); }
     // Applies to the next client initialization. A NULL language makes SteamApps return NULL.
     S_API void S_CALLTYPE MockHostSetApps(int available, const char* language, int lowViolence, int vacBanned)
     {

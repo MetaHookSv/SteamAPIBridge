@@ -6,9 +6,15 @@
 #include <SteamAPIBridge.h>
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstring>
 #include <memory>
+#include <unordered_set>
 #include <vector>
+
+// The client event has the same layout on every supported platform; authTicket and result were
+// appended after the earlier fields.
+static_assert(offsetof(SteamBridgeClientEvent, connect) == 160 && offsetof(SteamBridgeClientEvent, authTicket) == 416 && sizeof(SteamBridgeClientEvent) == 424);
 
 // The object behind a public FakeIP port handle.
 struct SteamBridgeFakeUDPPort
@@ -64,6 +70,12 @@ struct ServerQuery final : ISteamMatchmakingPingResponse, ISteamMatchmakingPlaye
 };
 
 struct HostCallback;
+// A session ticket the client issued and has not cancelled.
+struct AuthTicket
+{
+    SteamBridgeAuthTicketHandle handle;
+    HAuthTicket                 native;
+};
 struct Host
 {
     platform::Module               module{};
@@ -102,7 +114,13 @@ struct Host
     ISteamNetworkingUtils*                               utils{};
     bool                                                 utilsFromServer{};
     std::vector<std::unique_ptr<SteamBridgeFakeUDPPort>> ports;
+    // Session tickets the client has not cancelled, and the players whose authentication
+    // sessions the game server began and has not ended.
+    std::vector<AuthTicket>      authTickets;
+    std::unordered_set<uint64_t> authSessions;
 } host;
+// The last session ticket handle issued. Handles are never reused, not even after a restart.
+SteamBridgeAuthTicketHandle lastAuthTicket{};
 // The runtime that holds the Breakpad handler. Its reference is never released.
 platform::Module breakpadRuntime{};
 
@@ -114,6 +132,13 @@ void CopyText(char* destination, size_t capacity, const char* source)
     destination[length] = 0;
 }
 template <size_t Size> void CopyText(char (&destination)[Size], const char* source) { CopyText(destination, Size, source); }
+// The ticket the client has not cancelled with this native handle, or nullptr.
+AuthTicket* FindAuthTicket(HAuthTicket native)
+{
+    auto ticket = std::find_if(host.authTickets.begin(), host.authTickets.end(), [&](const AuthTicket& issued) { return issued.native == native; });
+    return ticket == host.authTickets.end() ? nullptr : &*ticket;
+}
+bool IsAuthSessionOpen(CSteamID player) { return host.authSessions.contains(player.ConvertToUint64()); }
 struct HostCallback final : CCallbackBase
 {
     int size;
@@ -203,6 +228,17 @@ struct HostCallback final : CCallbackBase
                 CopyText(event.connect, p->m_rgchConnect);
                 break;
             }
+            case GetAuthSessionTicketResponse_t::k_iCallback:
+            {
+                auto              p      = static_cast<GetAuthSessionTicketResponse_t*>(payload);
+                const AuthTicket* ticket = FindAuthTicket(p->m_hAuthTicket);
+                // The ticket was cancelled before Steam answered.
+                if (!ticket) return;
+                event.kind       = SB_CLIENT_AUTH_TICKET_RESPONSE;
+                event.authTicket = ticket->handle;
+                event.result     = p->m_eResult;
+                break;
+            }
             default:
                 return;
         }
@@ -245,7 +281,7 @@ struct HostCallback final : CCallbackBase
                 CopyText(event.text, p->m_rgchOptionalText);
                 break;
             }
-            default:
+            case GSClientKick_t::k_iCallback:
             {
                 auto p        = static_cast<GSClientKick_t*>(payload);
                 event.kind    = SB_SERVER_CLIENT_KICK;
@@ -253,6 +289,19 @@ struct HostCallback final : CCallbackBase
                 event.reason  = p->m_eDenyReason;
                 break;
             }
+            case ValidateAuthTicketResponse_t::k_iCallback:
+            {
+                auto p = static_cast<ValidateAuthTicketResponse_t*>(payload);
+                // The session ended before Steam answered.
+                if (!IsAuthSessionOpen(p->m_SteamID)) return;
+                event.kind         = SB_SERVER_AUTH_SESSION_RESPONSE;
+                event.steamID      = p->m_SteamID.ConvertToUint64();
+                event.ownerSteamID = p->m_OwnerSteamID.ConvertToUint64();
+                event.result       = p->m_eAuthSessionResponse;
+                break;
+            }
+            default:
+                return;
         }
         Dispatch(host.serverFn, host.serverUser, &event);
     }
@@ -291,6 +340,48 @@ void DestroyPorts(bool gameServer)
         return true;
     });
 }
+// Cancels the session tickets the client still holds before the client shuts down.
+void CancelAuthTickets()
+{
+    for (const AuthTicket& ticket : host.authTickets)
+        host.user->CancelAuthTicket(ticket.native);
+    host.authTickets.clear();
+}
+// Ends the authentication sessions the game server still holds before it shuts down.
+void EndAuthSessions()
+{
+    for (uint64_t player : host.authSessions)
+        host.server->EndAuthSession(CSteamID(uint64(player)));
+    host.authSessions.clear();
+}
+// Gives a ticket Steam issued a new handle. Returns SB_AUTH_TICKET_INVALID when the handles are
+// used up or the ticket could not be recorded.
+SteamBridgeAuthTicketHandle AddAuthTicket(HAuthTicket native)
+{
+    if (lastAuthTicket == UINT32_MAX) return SB_AUTH_TICKET_INVALID;
+    try
+    {
+        host.authTickets.push_back({lastAuthTicket + 1, native});
+    }
+    catch (...)
+    {
+        return SB_AUTH_TICKET_INVALID;
+    }
+    return ++lastAuthTicket;
+}
+// Records that the game server has an authentication session for player; false when it could not.
+bool TrackAuthSession(uint64_t player)
+{
+    try
+    {
+        host.authSessions.insert(player);
+    }
+    catch (...)
+    {
+        return false;
+    }
+    return true;
+}
 // Releases the server lists and cancels the server queries that stopped answering, outside dispatch.
 void RetireServerQueries()
 {
@@ -311,6 +402,7 @@ void ShutdownServer()
     if (!host.server) return;
     sns::StopSession(true);
     DestroyPorts(true);
+    EndAuthSessions();
     Unregister(host.serverCallbacks);
     host.server        = nullptr;
     host.serverSockets = nullptr;
@@ -327,6 +419,7 @@ void ShutdownHost()
     ShutdownServer();
     sns::StopSession(false);
     DestroyPorts(false);
+    CancelAuthTickets();
     for (auto& list : host.serverLists)
         list->released = true;
     for (auto& query : host.serverQueries)
@@ -457,8 +550,11 @@ SteamBridgeStatus SteamBridge_HostInit(const char* runtimePath, uint32_t initial
             Register<GameRichPresenceJoinRequested_t>(host.clientCallbacks, false);
             Register<FavoritesListChanged_t>(host.clientCallbacks, false);
             Register<PersonaStateChange_t>(host.clientCallbacks, false);
+            Register<GetAuthSessionTicketResponse_t>(host.clientCallbacks, false);
             Register<SteamNetConnectionStatusChangedCallback_t>(host.clientCallbacks, false);
-            sns::StartSession(false, host.sockets, host.utils);
+            // Session tickets need ISteamUser.
+            const uint64_t hostCapabilities = host.user ? uint64_t(SB_SNS_CAP_SESSION_TICKET) : 0;
+            sns::StartSession(false, host.sockets, host.utils, hostCapabilities);
         }
         return SB_OK;
     }
@@ -537,6 +633,41 @@ SteamBridgeStatus SteamBridge_UserTerminateGameConnection(uint32_t serverIP, uin
 {
     if (!host.user) return SB_UNAVAILABLE;
     host.user->TerminateGameConnection_DEPRECATED(serverIP, serverPort);
+    return SB_OK;
+}
+SteamBridgeStatus SteamBridge_UserGetAuthSessionTicket(uint64_t serverSteamID, void* ticket, uint32_t capacity, uint32_t* bytes, SteamBridgeAuthTicketHandle* handle)
+{
+    if (!bytes || !handle) return SB_INVALID_ARGUMENT;
+    *bytes  = 0;
+    *handle = SB_AUTH_TICKET_INVALID;
+    if (!ticket || !capacity || !CSteamID(uint64(serverSteamID)).IsValid()) return SB_INVALID_ARGUMENT;
+    if (!host.user) return SB_UNAVAILABLE;
+    SteamNetworkingIdentity server{};
+    server.SetSteamID64(serverSteamID);
+    const int   maxBytes = int(std::min<uint32_t>(capacity, INT32_MAX));
+    uint32      written  = 0;
+    HAuthTicket native   = host.user->GetAuthSessionTicket(ticket, maxBytes, &written, &server);
+    if (native == k_HAuthTicketInvalid) return SB_FAILED;
+    const bool                  fits   = written && written <= capacity;
+    SteamBridgeAuthTicketHandle issued = SB_AUTH_TICKET_INVALID;
+    if (fits) issued = AddAuthTicket(native);
+    if (!issued)
+    {
+        host.user->CancelAuthTicket(native);
+        return SB_FAILED;
+    }
+    *bytes  = written;
+    *handle = issued;
+    return SB_OK;
+}
+SteamBridgeStatus SteamBridge_UserCancelAuthTicket(SteamBridgeAuthTicketHandle handle)
+{
+    if (handle == SB_AUTH_TICKET_INVALID || handle > lastAuthTicket) return SB_INVALID_ARGUMENT;
+    auto ticket = std::find_if(host.authTickets.begin(), host.authTickets.end(), [&](const AuthTicket& issued) { return issued.handle == handle; });
+    // Cancelled before, or by the client's shutdown.
+    if (ticket == host.authTickets.end()) return SB_OK;
+    host.user->CancelAuthTicket(ticket->native);
+    host.authTickets.erase(ticket);
     return SB_OK;
 }
 SteamBridgeStatus SteamBridge_UserAdvertiseGame(uint64_t serverSteamID, uint32_t serverIP, uint16_t serverPort)
@@ -675,6 +806,7 @@ SteamBridgeStatus SteamBridge_ServerInit(uint32_t serverIP, uint16_t gamePort, u
         Register<GSClientDeny_t>(host.serverCallbacks, true);
         Register<GSClientKick_t>(host.serverCallbacks, true);
         Register<SteamNetworkingFakeIPResult_t>(host.serverCallbacks, true);
+        Register<ValidateAuthTicketResponse_t>(host.serverCallbacks, true);
         Register<SteamNetConnectionStatusChangedCallback_t>(host.serverCallbacks, true);
     }
     catch (...)
@@ -691,7 +823,8 @@ SteamBridgeStatus SteamBridge_ServerInit(uint32_t serverIP, uint16_t gamePort, u
         host.utils           = serverUtils;
         host.utilsFromServer = host.utils != nullptr;
     }
-    sns::StartSession(true, host.serverSockets, serverUtils);
+    // The game server always has ISteamGameServer, so it can begin authentication sessions.
+    sns::StartSession(true, host.serverSockets, serverUtils, SB_SNS_CAP_SESSION_TICKET);
     return SB_OK;
 }
 void SteamBridge_ServerShutdown()
@@ -801,6 +934,28 @@ SteamBridgeStatus SteamBridge_ServerCreateUnauthenticatedUserConnection(uint64_t
 SteamBridgeStatus SteamBridge_ServerSendUserDisconnect(uint64_t steamID)
 {
     return Server([&](ISteamGameServer& api) { api.SendUserDisconnect_DEPRECATED(CSteamID(uint64(steamID))); });
+}
+SteamBridgeStatus SteamBridge_ServerBeginAuthSession(uint64_t steamID, const void* ticket, uint32_t bytes, int32_t* result)
+{
+    if (!result) return SB_INVALID_ARGUMENT;
+    *result = SB_AUTH_SESSION_NOT_ASKED;
+    if (!ticket || !bytes || bytes > INT32_MAX || !CSteamID(uint64(steamID)).IsValid()) return SB_INVALID_ARGUMENT;
+    if (!host.server) return SB_UNAVAILABLE;
+    // The player is tracked before Steam begins the session, so a session Steam began is always
+    // tracked. A rejected request leaves an earlier session of the player open.
+    const bool wasOpen = host.authSessions.contains(steamID);
+    if (!TrackAuthSession(steamID)) return SB_FAILED;
+    *result          = host.server->BeginAuthSession(ticket, int(bytes), CSteamID(uint64(steamID)));
+    const bool begun = *result == k_EBeginAuthSessionResultOK;
+    if (!begun && !wasOpen) host.authSessions.erase(steamID);
+    return begun ? SB_OK : SB_FAILED;
+}
+SteamBridgeStatus SteamBridge_ServerEndAuthSession(uint64_t steamID)
+{
+    // Never begun, ended before, or ended by the game server's shutdown.
+    if (!host.authSessions.erase(steamID)) return SB_OK;
+    host.server->EndAuthSession(CSteamID(uint64(steamID)));
+    return SB_OK;
 }
 SteamBridgeStatus SteamBridge_ServerUpdateUserData(uint64_t steamID, const char* name, uint32_t score)
 {

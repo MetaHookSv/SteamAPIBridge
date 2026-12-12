@@ -1,4 +1,5 @@
 #pragma once
+#include <stdint.h>
 class ISteamNetworkingSockets;
 class ISteamNetworkingUtils;
 struct SteamNetConnectionStatusChangedCallback_t;
@@ -8,7 +9,9 @@ struct SteamNetConnectionStatusChangedCallback_t;
 namespace sns
 {
 // Called after the session initialized; sockets may be NULL, which leaves SNS unavailable.
-void StartSession(bool gameServer, ISteamNetworkingSockets* sockets, ISteamNetworkingUtils* utils);
+// hostCapabilities are the SB_SNS_CAP_* bits the session provides outside SteamNetworkingSockets,
+// such as session tickets; SteamBridge_SNSGetCapabilities reports them with its own.
+void StartSession(bool gameServer, ISteamNetworkingSockets* sockets, ISteamNetworkingUtils* utils, uint64_t hostCapabilities);
 // Called before the session's callbacks are unregistered: closes the connections and
 // listen sockets, destroys the poll groups and releases every leased message.
 void StopSession(bool gameServer);

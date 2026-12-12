@@ -36,6 +36,16 @@ struct MockHostForwardedData
     bool     snsLinger;
     // InitAuthentication calls of the client [0] and the game server [1].
     int snsAuthenticationInits[2];
+    // Session tickets: the server the last ticket was bound to, the native handle of the last
+    // ticket issued and cancelled, and the authentication sessions the game server began and ended.
+    uint64_t ticketServerSteamID;
+    uint32_t issuedTicket;
+    uint32_t cancelledTicket;
+    int      ticketsCancelled;
+    uint64_t beganSteamID;
+    uint32_t beganBytes;
+    uint64_t endedSteamID;
+    int      sessionsEnded;
     // Server list requests (the SB_SERVER_LIST_* kind), their first filter and the calls made on them.
     int      listKind;
     uint32_t listAppID;
@@ -84,6 +94,20 @@ enum
 {
     MOCK_FAKE_FROM_IP    = 0,
     MOCK_FAKE_FROM_STEAM = 1
+};
+// What MockHostSetAuthTicket makes GetAuthSessionTicket do: issue a ticket, issue none, or issue a
+// handle with an empty ticket.
+enum
+{
+    MOCK_AUTH_TICKET_ISSUE  = 0,
+    MOCK_AUTH_TICKET_REFUSE = 1,
+    MOCK_AUTH_TICKET_EMPTY  = 2
+};
+// The ticket the fixture issues; its NUL is not part of the ticket.
+constexpr char MockAuthTicket[] = "sess";
+enum
+{
+    MOCK_AUTH_TICKET_BYTES = sizeof(MockAuthTicket) - 1
 };
 enum
 {
