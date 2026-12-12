@@ -350,6 +350,9 @@ class NetworkingSockets;
 extern NetworkingSockets serverSockets;
 int                      snsMessages{};
 EResult                  snsSendResult = k_EResultOK;
+// Whether Steam provides the SteamNetworkingSockets and SteamNetworkingUtils of the client (0) and
+// the game server (1); MockHostSetSNSInterfaces changes them.
+bool snsSocketsAvailable[2]{true, true}, snsUtilsAvailable[2]{true, true};
 
 struct Endpoint
 {
@@ -369,7 +372,31 @@ public:
     std::map<uint32, SteamNetworkingIPAddr> listeners;
     std::set<uint32>                        groups;
     std::deque<FakeMessage*>                messages;
-    HSteamListenSocket                      CreateListenSocketIP(const SteamNetworkingIPAddr& addr, int options, const SteamNetworkingConfigValue_t* config) override
+    // Transport authentication. A first InitAuthentication starts an attempt; MockHostSetSNSAuthentication
+    // sets any status, and a session shutdown resets it.
+    ESteamNetworkingAvailability authentication = k_ESteamNetworkingAvailability_NeverTried;
+    std::string                  authenticationDebug;
+    ESteamNetworkingAvailability InitAuthentication() override
+    {
+        ++forwarded.snsAuthenticationInits;
+        if (authentication == k_ESteamNetworkingAvailability_NeverTried) authentication = k_ESteamNetworkingAvailability_Attempting;
+        return authentication;
+    }
+    ESteamNetworkingAvailability GetAuthenticationStatus(SteamNetAuthenticationStatus_t* details) override
+    {
+        if (details)
+        {
+            details->m_eAvail = authentication;
+            std::snprintf(details->m_debugMsg, sizeof(details->m_debugMsg), "%s", authenticationDebug.c_str());
+        }
+        return authentication;
+    }
+    void ResetAuthentication()
+    {
+        authentication = k_ESteamNetworkingAvailability_NeverTried;
+        authenticationDebug.clear();
+    }
+    HSteamListenSocket CreateListenSocketIP(const SteamNetworkingIPAddr& addr, int options, const SteamNetworkingConfigValue_t* config) override
     {
         if (options || config) return 0;
         listeners[++next] = addr;
@@ -653,6 +680,7 @@ extern "C"
         std::erase_if(queue, [](const Queued& q) { return !q.gameServer && q.id == SteamNetConnectionStatusChangedCallback_t::k_iCallback; });
         clientInitialized  = false;
         clientSockets.next = 0;
+        clientSockets.ResetAuthentication();
         ++shutdowns;
     }
     S_API void S_CALLTYPE SteamAPI_RunCallbacks()
@@ -671,9 +699,9 @@ extern "C"
         if (!std::strcmp(version, STEAMFRIENDS_INTERFACE_VERSION)) return friendsAvailable ? &friends : nullptr;
         if (!std::strcmp(version, STEAMMATCHMAKING_INTERFACE_VERSION)) return &matchmaking;
         if (!std::strcmp(version, STEAMMATCHMAKINGSERVERS_INTERFACE_VERSION)) return &matchmakingServers;
-        if (!std::strcmp(version, STEAMNETWORKINGSOCKETS_INTERFACE_VERSION)) return steamUser == 1 ? &clientSockets : nullptr;
+        if (!std::strcmp(version, STEAMNETWORKINGSOCKETS_INTERFACE_VERSION)) return steamUser == 1 && snsSocketsAvailable[0] ? &clientSockets : nullptr;
         // The global utilities (user 0) exist once the client is initialized.
-        if (!std::strcmp(version, STEAMNETWORKINGUTILS_INTERFACE_VERSION)) return clientInitialized && !steamUser ? &utils : nullptr;
+        if (!std::strcmp(version, STEAMNETWORKINGUTILS_INTERFACE_VERSION)) return clientInitialized && !steamUser && snsUtilsAvailable[0] ? &utils : nullptr;
         if (!std::strcmp(version, STEAMUTILS_INTERFACE_VERSION)) return clientInitialized && !steamUser ? &steamUtils : nullptr;
         return nullptr;
     }
@@ -690,6 +718,7 @@ extern "C"
         std::erase_if(queue, [](const Queued& q) { return q.gameServer && q.id == SteamNetConnectionStatusChangedCallback_t::k_iCallback; });
         serverInitialized  = false;
         serverSockets.next = 0;
+        serverSockets.ResetAuthentication();
         ++serverShutdowns;
     }
     S_API void S_CALLTYPE       SteamGameServer_RunCallbacks() { Dispatch(true); }
@@ -698,8 +727,8 @@ extern "C"
     {
         if (!serverInitialized) return nullptr;
         if (!std::strcmp(version, STEAMGAMESERVER_INTERFACE_VERSION)) return &server;
-        if (!std::strcmp(version, STEAMNETWORKINGSOCKETS_INTERFACE_VERSION)) return steamUser == 2 ? &serverSockets : nullptr;
-        if (!std::strcmp(version, STEAMNETWORKINGUTILS_INTERFACE_VERSION)) return !steamUser ? &serverUtils : nullptr;
+        if (!std::strcmp(version, STEAMNETWORKINGSOCKETS_INTERFACE_VERSION)) return steamUser == 2 && snsSocketsAvailable[1] ? &serverSockets : nullptr;
+        if (!std::strcmp(version, STEAMNETWORKINGUTILS_INTERFACE_VERSION)) return !steamUser && snsUtilsAvailable[1] ? &serverUtils : nullptr;
         return nullptr;
     }
     S_API void S_CALLTYPE SteamAPI_RegisterCallback(CCallbackBase* callback, int) { callbacks.push_back(callback); }
@@ -724,6 +753,17 @@ extern "C"
 
     // Fixture control.
     S_API void S_CALLTYPE MockHostSetSNSSendResult(int result) { snsSendResult = EResult(result); }
+    S_API void S_CALLTYPE MockHostSetSNSInterfaces(int gameServer, int sockets, int utils)
+    {
+        snsSocketsAvailable[gameServer != 0] = sockets != 0;
+        snsUtilsAvailable[gameServer != 0]   = utils != 0;
+    }
+    S_API void S_CALLTYPE MockHostSetSNSAuthentication(int gameServer, int availability, const char* debug)
+    {
+        auto& sockets               = gameServer ? serverSockets : clientSockets;
+        sockets.authentication      = ESteamNetworkingAvailability(availability);
+        sockets.authenticationDebug = debug ? debug : "";
+    }
     S_API void S_CALLTYPE MockHostSetFailInit(int value) { failInit = value; }
     S_API void S_CALLTYPE MockHostSetVoiceResult(int value) { voiceResult = value; }
     // Applies to the next client initialization. A NULL language makes SteamApps return NULL.

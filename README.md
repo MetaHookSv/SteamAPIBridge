@@ -176,6 +176,28 @@ rules as `UserGetLaunchCommandLine`. `SNSAddressToString` formats a
 `SB_SNS_ADDRESS_STRING_BYTES`; it also needs a running session. Resolving host names is
 left to the caller.
 
+`SNSGetCapabilities` writes the `SB_SNS_CAP_*` bits of the session `gameServer` selects,
+so a host can learn before negotiating a connection what the session supports. A bit
+states only that the bridge and the running session provide the functions; whether a route
+can be advertised still depends on the listen socket result and the authentication status.
+Both sessions report IP listen, IPv6, real-time status and transport authentication; only
+the client reports IP connect. Fake network simulation is reported while any session has
+the networking utilities. P2P, SDR and session tickets are not implemented, so their bits
+stay clear. A session that is not running, or that Steam gave no SteamNetworkingSockets,
+returns `SB_UNAVAILABLE` with zero capabilities.
+
+`SNSInitAuthentication` asks Steam to acquire the certificates the session needs for
+authenticated, encrypted connections, or retries after a failure; Steam does not retry by
+itself. `SNSGetAuthenticationStatus` reads the status. Both write the session's
+`SteamBridgeSNSAuthenticationStatus`: the `SB_SNS_AVAILABILITY_*` value
+(ESteamNetworkingAvailability) and Steam's English diagnostics, truncated to
+`SB_SNS_AUTHENTICATION_DEBUG_BYTES` including the NUL. They return `SB_OK` while the
+availability is not negative (`SB_SNS_AVAILABILITY_CURRENT` means ready) and `SB_FAILED`,
+with the status still written, when Steam reports a problem. Each session has its own
+status, which starts over after the session restarts. Transport authentication
+authenticates the connection, not the player, and does not replace the game's ticket
+authentication.
+
 A handle that is unknown, of another kind, closed, or from a session that shut down
 returns `SB_INVALID_ARGUMENT`, as does an unknown `gameServer` value. Creating in a
 session that is not running, or configuring or formatting without the networking
@@ -232,7 +254,10 @@ forwarding, stream events, context isolation, cancellation and reentrant destruc
 `SteamBridge.SteamNetworkingSockets` exercises IPv4-mapped and IPv6 connections
 between mock client and server sessions, callback routing, bidirectional batched
 delivery, lease lifetime, send failures, configuration, global network simulation
-settings, diagnostics text, address formatting, status fields and session restart. Fixtures never initialize the real Steam client or make network requests.
+settings, diagnostics text, address formatting, status fields and session restart, and the
+capabilities and transport authentication status of a client only, a dedicated server,
+both sessions, sessions without SteamNetworkingSockets or networking utilities, and
+sessions that shut down and restart. Fixtures never initialize the real Steam client or make network requests.
 
 Two manual tools are built but not run by CTest. `SteamBridgeLoadSmoke` (Windows)
 accepts real Steam DLL and consumer DLL paths for loader-only checks.

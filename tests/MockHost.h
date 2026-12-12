@@ -34,6 +34,7 @@ struct MockHostForwardedData
     float    snsFloatValue;
     int      connectionsAtListenerClose, listenersAtGroupDestroy, handlesAtSNSUnregister;
     bool     snsLinger;
+    int      snsAuthenticationInits;
     // Server list requests (the SB_SERVER_LIST_* kind), their first filter and the calls made on them.
     int      listKind;
     uint32_t listAppID;

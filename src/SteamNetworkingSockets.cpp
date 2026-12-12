@@ -14,7 +14,9 @@ static_assert(sizeof(SteamBridgeSNSEvent) == 184 && offsetof(SteamBridgeSNSEvent
 static_assert(sizeof(SteamBridgeSNSMessage) == 48 && offsetof(SteamBridgeSNSMessage, data) == 24 && offsetof(SteamBridgeSNSMessage, bytes) == 32 &&
               offsetof(SteamBridgeSNSMessage, reserved) == 44);
 static_assert(sizeof(SteamBridgeSNSRealTimeStatus) == 40 && offsetof(SteamBridgeSNSRealTimeStatus, sendRate) == 24);
+static_assert(sizeof(SteamBridgeSNSAuthenticationStatus) == 260 && offsetof(SteamBridgeSNSAuthenticationStatus, debug) == 4);
 static_assert(SB_SNS_DEBUG_BYTES == k_cchSteamNetworkingMaxConnectionCloseReason);
+static_assert(SB_SNS_AUTHENTICATION_DEBUG_BYTES == sizeof(SteamNetAuthenticationStatus_t::m_debugMsg));
 // The public sizes and configuration keys are Steam's values, passed through unchanged.
 constexpr bool SameValue(int bridge, int steam) { return bridge == steam; }
 static_assert(SameValue(SB_SNS_ADDRESS_STRING_BYTES, SteamNetworkingIPAddr::k_cchMaxString));
@@ -36,6 +38,11 @@ static_assert(SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, k_ESteamNetwo
               SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_AVG, k_ESteamNetworkingConfig_FakePacketJitter_Recv_Avg) &&
               SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_MAX, k_ESteamNetworkingConfig_FakePacketJitter_Recv_Max) &&
               SameValue(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_JITTER_RECV_PCT, k_ESteamNetworkingConfig_FakePacketJitter_Recv_Pct));
+static_assert(SameValue(SB_SNS_AVAILABILITY_CANNOT_TRY, k_ESteamNetworkingAvailability_CannotTry) && SameValue(SB_SNS_AVAILABILITY_FAILED, k_ESteamNetworkingAvailability_Failed) &&
+              SameValue(SB_SNS_AVAILABILITY_PREVIOUSLY, k_ESteamNetworkingAvailability_Previously) && SameValue(SB_SNS_AVAILABILITY_RETRYING, k_ESteamNetworkingAvailability_Retrying) &&
+              SameValue(SB_SNS_AVAILABILITY_UNKNOWN, k_ESteamNetworkingAvailability_Unknown) && SameValue(SB_SNS_AVAILABILITY_NEVER_TRIED, k_ESteamNetworkingAvailability_NeverTried) &&
+              SameValue(SB_SNS_AVAILABILITY_WAITING, k_ESteamNetworkingAvailability_Waiting) && SameValue(SB_SNS_AVAILABILITY_ATTEMPTING, k_ESteamNetworkingAvailability_Attempting) &&
+              SameValue(SB_SNS_AVAILABILITY_CURRENT, k_ESteamNetworkingAvailability_Current));
 
 namespace
 {
@@ -163,6 +170,28 @@ ISteamNetworkingUtils* AnyUtils()
 template <class F> SteamBridgeStatus WithConnection(SteamBridgeSNSConnectionHandle connection, F fn) { return WithHandle(&Session::connections, connection, fn); }
 template <class F> SteamBridgeStatus WithListener(SteamBridgeSNSListenSocketHandle listener, F fn) { return WithHandle(&Session::listeners, listener, fn); }
 template <class F> SteamBridgeStatus WithPollGroup(SteamBridgeSNSPollGroupHandle group, F fn) { return WithHandle(&Session::pollGroups, group, fn); }
+
+// The SB_SNS_CAP_* bits a running session supports. P2P, SDR and session tickets are not
+// implemented, so their bits stay clear.
+uint64_t Capabilities(const Session& session)
+{
+    uint64_t capabilities = SB_SNS_CAP_IP_LISTEN | SB_SNS_CAP_IPV6 | SB_SNS_CAP_REAL_TIME_STATUS | SB_SNS_CAP_TRANSPORT_AUTHENTICATION;
+    // Only the client connects out (SteamBridge_SNSConnectByIPAddress).
+    if (RoleOf(session) == ClientRole) capabilities |= SB_SNS_CAP_IP_CONNECT;
+    // The fake packet settings are global and go through whichever session has the utilities.
+    if (AnyUtils()) capabilities |= SB_SNS_CAP_FAKE_NETWORK;
+    return capabilities;
+}
+
+// Copies the session's authentication status into status, which the caller has zeroed. A
+// negative availability is a problem Steam reports, so it is SB_FAILED.
+SteamBridgeStatus CopyAuthenticationStatus(Session& session, SteamBridgeSNSAuthenticationStatus& status)
+{
+    SteamNetAuthenticationStatus_t details{};
+    status.availability = session.sockets->GetAuthenticationStatus(&details);
+    std::memcpy(status.debug, details.m_debugMsg, strnlen(details.m_debugMsg, sizeof(status.debug) - 1));
+    return status.availability < 0 ? SB_FAILED : SB_OK;
+}
 
 SteamNetworkingIPAddr ToNative(const SteamBridgeSNSAddress& address)
 {
@@ -641,4 +670,32 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCreateSocketPair(uint32_t game
         *first = *second = InvalidHandle;
         return SB_FAILED;
     });
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetCapabilities(uint32_t gameServer, uint64_t* capabilities)
+{
+    if (!capabilities) return SB_INVALID_ARGUMENT;
+    *capabilities = 0;
+    return WithSession(gameServer, [&](const Session& session) {
+        *capabilities = Capabilities(session);
+        return SB_OK;
+    });
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSInitAuthentication(uint32_t gameServer, SteamBridgeSNSAuthenticationStatus* status)
+{
+    if (!status) return SB_INVALID_ARGUMENT;
+    *status = {};
+    return WithSession(gameServer, [&](Session& session) {
+        // InitAuthentication returns the availability; the details come with the status query.
+        session.sockets->InitAuthentication();
+        return CopyAuthenticationStatus(session, *status);
+    });
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetAuthenticationStatus(uint32_t gameServer, SteamBridgeSNSAuthenticationStatus* status)
+{
+    if (!status) return SB_INVALID_ARGUMENT;
+    *status = {};
+    return WithSession(gameServer, [&](Session& session) { return CopyAuthenticationStatus(session, *status); });
 }

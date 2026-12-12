@@ -465,6 +465,57 @@ extern "C"
     // Creates two connected endpoints in one session for local testing.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCreateSocketPair(uint32_t gameServer, SteamBridgeSNSConnectionHandle* first, SteamBridgeSNSConnectionHandle* second);
 
+    // The features SteamBridge_SNSGetCapabilities reports. A bit only states that the bridge and the
+    // running session provide the functions; whether a route can be offered still depends on the
+    // listen socket and the authentication status. Bits not listed here are reserved and clear.
+    enum
+    {
+        SB_SNS_CAP_IP_CONNECT               = 0x1,  // SteamBridge_SNSConnectByIPAddress; the client only.
+        SB_SNS_CAP_IP_LISTEN                = 0x2,  // SteamBridge_SNSCreateListenSocketIP.
+        SB_SNS_CAP_IPV6                     = 0x4,  // IPv6 addresses, besides IPv4-mapped ones.
+        SB_SNS_CAP_REAL_TIME_STATUS         = 0x8,  // SteamBridge_SNSGetConnectionRealTimeStatus.
+        SB_SNS_CAP_FAKE_NETWORK             = 0x10, // The SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_* keys.
+        SB_SNS_CAP_TRANSPORT_AUTHENTICATION = 0x20, // SteamBridge_SNSInitAuthentication and SteamBridge_SNSGetAuthenticationStatus.
+        // Features the bridge does not implement yet; always clear.
+        SB_SNS_CAP_P2P            = 0x40,
+        SB_SNS_CAP_SDR            = 0x80,
+        SB_SNS_CAP_SESSION_TICKET = 0x100
+    };
+    // Writes the SB_SNS_CAP_* bits of the session gameServer selects. SB_UNAVAILABLE, with
+    // *capabilities zero: the session is not running or Steam has no SteamNetworkingSockets for it.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetCapabilities(uint32_t gameServer, uint64_t* capabilities);
+
+    // Values of Steam's ESteamNetworkingAvailability. Negative values report a problem.
+    enum
+    {
+        SB_SNS_AVAILABILITY_CANNOT_TRY  = -102,
+        SB_SNS_AVAILABILITY_FAILED      = -101,
+        SB_SNS_AVAILABILITY_PREVIOUSLY  = -100,
+        SB_SNS_AVAILABILITY_RETRYING    = -10,
+        SB_SNS_AVAILABILITY_UNKNOWN     = 0,
+        SB_SNS_AVAILABILITY_NEVER_TRIED = 1,
+        SB_SNS_AVAILABILITY_WAITING     = 2,
+        SB_SNS_AVAILABILITY_ATTEMPTING  = 3,
+        SB_SNS_AVAILABILITY_CURRENT     = 100
+    };
+    enum
+    {
+        SB_SNS_AUTHENTICATION_DEBUG_BYTES = 256
+    };
+    // A copy of Steam's SteamNetAuthenticationStatus_t.
+    typedef struct SteamBridgeSNSAuthenticationStatus
+    {
+        int32_t availability;                             // An SB_SNS_AVAILABILITY_* value.
+        char    debug[SB_SNS_AUTHENTICATION_DEBUG_BYTES]; // NUL-terminated English diagnostics.
+    } SteamBridgeSNSAuthenticationStatus;
+    // Transport authentication: the certificates the session needs for authenticated, encrypted
+    // connections. It authenticates the transport, not the player, and does not replace the game's
+    // ticket authentication. Init starts acquiring them, or retries after a failure; Steam does not
+    // retry by itself. Both functions write the session's current status: SB_OK while Steam reports
+    // no problem (SB_SNS_AVAILABILITY_CURRENT means ready), SB_FAILED for a negative availability.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSInitAuthentication(uint32_t gameServer, SteamBridgeSNSAuthenticationStatus* status);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetAuthenticationStatus(uint32_t gameServer, SteamBridgeSNSAuthenticationStatus* status);
+
     // Server browsing (ISteamMatchmakingServers), host mode with an initialized client. IPv4
     // addresses and ports are in host byte order, as Steam reports them. A list request or a
     // server query answers through its callback, synchronously during SteamBridge_HostRunCallbacks;
