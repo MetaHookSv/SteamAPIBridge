@@ -273,18 +273,20 @@ extern "C"
     enum
     {
         SB_AUTH_TICKET_INVALID = 0,
-        // The ticket buffer size Steam's documentation asks for; Steam cannot report the size a
-        // ticket needs.
+        // The ticket buffer size Steam's documentation suggests. Steam cannot report the size a
+        // ticket needs; a larger buffer is accepted.
         SB_AUTH_TICKET_BYTES = 1024,
         // The *result of SteamBridge_ServerBeginAuthSession when Steam was not asked. Steam's
         // k_EBeginAuthSessionResultOK is 0, so zero cannot mean "not asked".
         SB_AUTH_SESSION_NOT_ASKED = -1
     };
-    // Writes a ticket that only the game server serverSteamID accepts, and *bytes its length. *handle
+    // Writes a ticket that only the game server serverSteamID accepts, and *bytes its length. Take
+    // serverSteamID from a source the client trusts, not from the server's own reply. *handle
     // names the ticket in SB_CLIENT_AUTH_TICKET_RESPONSE, which reports when Steam has registered it,
     // and in SteamBridge_UserCancelAuthTicket. Handles are never reused, not even after a restart.
     // A serverSteamID that is not a valid SteamID is SB_INVALID_ARGUMENT, so every ticket is bound to
-    // its server. SB_FAILED: Steam issued no ticket, or one that does not fit capacity.
+    // its server. SB_FAILED: Steam issued no ticket, or one that does not fit capacity. Failures
+    // clear the outputs that are not NULL.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_UserGetAuthSessionTicket(uint64_t serverSteamID, void* ticket, uint32_t capacity, uint32_t* bytes, SteamBridgeAuthTicketHandle* handle);
     // Cancels a ticket when the game with its server ends; the server then receives
     // k_EAuthSessionResponseAuthTicketCanceled. Cancelling a ticket again, also after the client
@@ -294,10 +296,15 @@ extern "C"
     // EBeginAuthSessionResult, or SB_AUTH_SESSION_NOT_ASKED, and anything but
     // k_EBeginAuthSessionResultOK returns SB_FAILED. OK only means the ticket is well formed:
     // SB_SERVER_AUTH_SESSION_RESPONSE reports Steam's verdict, and again whenever it changes until
-    // the session ends (a VAC ban, a cancelled ticket).
+    // the session ends (a VAC ban, a cancelled ticket). Steam's responses name only the player, so
+    // after the player's session ends the next begin waits for a SteamBridge_ServerRunCallbacks that
+    // drops the responses queued for the ended session: until then SB_FAILED with
+    // SB_AUTH_SESSION_NOT_ASKED; retry after it.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_ServerBeginAuthSession(uint64_t steamID, const void* ticket, uint32_t bytes, int32_t* result);
-    // Ends the session begun for steamID; its late responses are dropped. Ending a session that is not
-    // open, also after the game server shut down and ended it, is harmless.
+    // Ends the session begun for steamID. The responses Steam queued for it before the next
+    // SteamBridge_ServerRunCallbacks returns are dropped; one Steam sends later, after the player
+    // began again, cannot be told apart. Ending a session that is not open, also after the game
+    // server shut down and ended it, is harmless.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_ServerEndAuthSession(uint64_t steamID);
 
     // FakeIP datagrams (ISteamNetworkingFakeUDPPort), host mode. IPv4 addresses and ports are in
@@ -535,13 +542,12 @@ extern "C"
         SB_SNS_CAP_REAL_TIME_STATUS         = 0x8,  // SteamBridge_SNSGetConnectionRealTimeStatus.
         SB_SNS_CAP_FAKE_NETWORK             = 0x10, // The SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_* keys.
         SB_SNS_CAP_TRANSPORT_AUTHENTICATION = 0x20, // SteamBridge_SNSInitAuthentication and SteamBridge_SNSGetAuthenticationStatus.
+        SB_SNS_CAP_P2P                      = 0x40, // Not implemented yet; always clear.
+        SB_SNS_CAP_SDR                      = 0x80, // Not implemented yet; always clear.
         // The session's half of session tickets: SteamBridge_UserGetAuthSessionTicket and
         // SteamBridge_UserCancelAuthTicket for the client, SteamBridge_ServerBeginAuthSession and
         // SteamBridge_ServerEndAuthSession for the game server.
-        SB_SNS_CAP_SESSION_TICKET = 0x100,
-        // Features the bridge does not implement yet; always clear.
-        SB_SNS_CAP_P2P = 0x40,
-        SB_SNS_CAP_SDR = 0x80
+        SB_SNS_CAP_SESSION_TICKET = 0x100
     };
     // Writes the SB_SNS_CAP_* bits of the session gameServer selects. SB_UNAVAILABLE, with
     // *capabilities zero: the session is not running or Steam has no SteamNetworkingSockets for it.

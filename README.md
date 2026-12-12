@@ -68,9 +68,9 @@ both leave the runtime unloaded. A dedicated server passes `initializeClient = 0
 only uses the game server functions.
 
 * Client: game connection tickets (`InitiateGameConnection_DEPRECATED`), session tickets
-  (`GetAuthSessionTicket`, `CancelAuthTicket`), SteamID, persona name, app subscription, current game language, low violence, launch command line and voice
-  (User023, Friends018, Apps009). Missing interfaces make the corresponding calls return
-  `SB_UNAVAILABLE`.
+  (`GetAuthSessionTicket`, `CancelAuthTicket`), SteamID, persona name, app subscription,
+  current game language, low violence, launch command line and voice (User023, Friends018,
+  Apps009). Missing interfaces make the corresponding calls return `SB_UNAVAILABLE`.
 * Game server (`SteamBridge_ServerInit`): GameServer015 logon, server rules and
   heartbeats, ticket authentication (`SendUserConnectAndAuthenticate_DEPRECATED`),
   authentication sessions (`BeginAuthSession`, `EndAuthSession`), bots and shared-socket
@@ -125,38 +125,51 @@ ticket.
 
 * `UserGetAuthSessionTicket(serverSteamID, ...)` binds every ticket to the game server's
   SteamID (`SteamNetworkingIdentity`); an invalid SteamID is `SB_INVALID_ARGUMENT`, so the
-  bridge never issues a ticket another server could use. Pass a buffer of
-  `SB_AUTH_TICKET_BYTES`; Steam cannot report the size a ticket needs. The ticket gets a
-  bridge handle that is never reused, not even after a restart, because Steam's native
-  handles restart with the client session.
+  bridge never issues a ticket another server could use. Start with a buffer of
+  `SB_AUTH_TICKET_BYTES`, the size Steam's documentation suggests; Steam cannot report the
+  size a ticket needs, and a larger buffer is accepted. A failure clears the outputs it was
+  given. The ticket gets a bridge handle that is never reused, not even after a restart,
+  because Steam's native handles may restart with the client session.
 * `SB_CLIENT_AUTH_TICKET_RESPONSE` reports `GetAuthSessionTicketResponse_t` for a ticket the
   client has not cancelled, with its handle and the Steam `EResult`; a response for a
   cancelled ticket is dropped.
 * `UserCancelAuthTicket` cancels a ticket once; cancelling it again, also after the client
   session shut down, is harmless. Client shutdown cancels the tickets still held.
-* `ServerBeginAuthSession` returns Steam's `EBeginAuthSessionResult` (`SB_AUTH_SESSION_NOT_ASKED`
-  when Steam was not called); only `k_EBeginAuthSessionResultOK` opens a session. A rejected
-  ticket for a player whose session is open, such as a duplicate, leaves that session open.
+* `ServerBeginAuthSession` writes Steam's `EBeginAuthSessionResult` to `*result`
+  (`SB_AUTH_SESSION_NOT_ASKED` when Steam was not called) and returns `SB_OK` only for
+  `k_EBeginAuthSessionResultOK`, which opens a session. A rejected ticket for a player whose
+  session is open, such as a duplicate, leaves that session open.
 * `SB_SERVER_AUTH_SESSION_RESPONSE` copies `ValidateAuthTicketResponse_t` (SteamID, owner
   SteamID and `EAuthSessionResponse`) while the player's session is open. Steam answers
   once a ticket is verified and again whenever the verdict changes, for example a VAC ban
-  or a cancelled ticket. A response after `ServerEndAuthSession` is dropped.
+  or a cancelled ticket.
 * `ServerEndAuthSession` ends an open session once; ending one that is not open is harmless.
-  Game server shutdown ends the sessions still open.
+  Game server shutdown ends the sessions still open. Steam's responses name the player, not
+  the session, so the bridge drops the responses for an ended session that reach the next
+  `ServerRunCallbacks`. Until that call returns, `ServerBeginAuthSession` for the same player
+  fails with `SB_AUTH_SESSION_NOT_ASKED`; begin again after it. A response that Steam sends
+  even later, after the player began again, cannot be told apart from the new session's.
 
 A host should use them in this order:
 
-1. Client: take a new ticket for each connection attempt, bound to the server SteamID that
-   the server's challenge reply named, and send it with the connect request without waiting
-   for `SB_CLIENT_AUTH_TICKET_RESPONSE`. A failed response ends the attempt without falling
-   back to a weaker authentication. Cancel the ticket when the attempt ends, the connection
+1. Client: take a new ticket for each connection attempt, bound to a server SteamID from a
+   source the client trusts, never from what the server says about itself, such as its
+   challenge reply: a malicious server could name another server's SteamID and pass the
+   ticket on to that server. End the attempt when the challenge names a different SteamID.
+   Without a trusted SteamID do not use a session ticket, because the bridge cannot bind one
+   to an address. Send the ticket with the connect request without waiting for
+   `SB_CLIENT_AUTH_TICKET_RESPONSE`. A failed response ends the attempt without falling back
+   to a weaker authentication. Cancel the ticket when the attempt ends, the connection
    closes or the client falls back to another route.
-2. Server: a nonzero `peerSteamID` in a SteamNetworkingSockets connection's info is a SteamID
-   that Steam authenticated, because the bridge does not let a host accept unauthenticated
-   connections (`IP_AllowWithoutAuth` is not a key it sets). The SteamID in the connect
-   request must then equal it. Then call `ServerBeginAuthSession`. On
-   `k_EBeginAuthSessionResultDuplicateRequest`, apply the server's policy for a player who
-   reconnects: drop the old slot, end its session, and begin again once.
+2. Server: call `ServerBeginAuthSession` with the SteamID of the connect request. Only
+   Steam's verdict proves that SteamID. A SteamNetworkingSockets connection's `peerSteamID`
+   is the identity the peer presented, and the bridge does not report whether Steam
+   authenticated it, so comparing the two only checks consistency. On
+   `k_EBeginAuthSessionResultDuplicateRequest`, keep the player who holds the session and
+   refuse the new connection: a duplicate only means that the SteamID has a session, and
+   ending that session for it would let anyone who knows a player's SteamID disconnect the
+   player. A player who really reconnects gets in after the old connection times out and its
+   session ends.
 3. A successful begin does not admit the player. Let the player enter the game only after
    `SB_SERVER_AUTH_SESSION_RESPONSE` reports `k_EAuthSessionResponseOK`, and time out
    otherwise. A later response other than OK removes the player. Check bans against both
@@ -305,10 +318,11 @@ subscription, game language (including truncation and a missing language), low v
 launch command line (size probing, truncation, empty and invalid arguments), voice
 capture/decoding and non-OK voice results, client and game server event translation
 and dispatcher separation, session tickets (binding to the server SteamID, Steam's
-response, refused and empty tickets, cancellation, late responses, cancellation at shutdown
-and handles that survive a restart while Steam reuses its own) and authentication sessions
-(synchronous rejection, verdicts and their changes, duplicates, ending, late verdicts and
-ending at shutdown), deferred shutdown from callbacks, game server setters and
+response, refused and empty tickets, cleared outputs, cancellation, late responses,
+cancellation at shutdown and handles that survive a restart while Steam reuses its own) and
+authentication sessions (forwarded ticket bytes, synchronous rejection, verdicts and their
+changes, duplicates, ending, late verdicts, beginning again only after the dispatch that
+drops them, and ending at shutdown), deferred shutdown from callbacks, game server setters and
 authentication, packets, dedicated (server-only) sessions, and FakeIP ports: datagram
 send results, delivery and dropping, cleanup, session-owned port destruction, the game
 server's FakeIP request and result event, diagnostics forwarding, and server browsing:
@@ -330,13 +344,14 @@ authentication failure and retry, and across shutdown and restart. Fixtures neve
 
 Two manual tools are built but not run by CTest. `SteamBridgeLoadSmoke` (Windows)
 accepts real Steam DLL and consumer DLL paths for loader-only checks.
-`SteamBridgeHostSmoke <runtime> [seconds] [session]` needs a running, logged-in Steam client and
-`steam_appid.txt` in the working directory: it initializes the client, logs a game
-server on anonymously, authenticates the client's ticket and exits zero on
+`SteamBridgeHostSmoke <runtime> [seconds] [session]` needs a running, logged-in Steam
+client and `steam_appid.txt` in the working directory: it initializes the client, logs a
+game server on anonymously, authenticates the client's ticket and exits zero on
 GSClientApprove. With `session` it authenticates with a session ticket bound to the game
 server instead, then with one bound to another server SteamID, and exits zero when Steam
-accepts the first and refuses the second
-(`k_EAuthSessionResponseAuthTicketNetworkIdentityFailure` or a rejected begin). Neither validates screenshot submission, real HTTP traffic, FakeIP
+accepts the first and its identity check refuses the second
+(`k_EAuthSessionResponseAuthTicketNetworkIdentityFailure`); any other outcome of the second
+is reported as inconclusive. Neither validates screenshot submission, real HTTP traffic, FakeIP
 traffic over the Steam relay, engine hooks or gameplay; those require running each target
 game (FakeIP traffic also needs a second Steam account).
 

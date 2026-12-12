@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include <cstdint>
 class ISteamNetworkingSockets;
 class ISteamNetworkingUtils;
 struct SteamNetConnectionStatusChangedCallback_t;

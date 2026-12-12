@@ -75,12 +75,11 @@ public:
         forwarded.ticketServerSteamID = server ? server->GetSteamID64() : 0;
         *bytes                        = 0;
         if (authTicketMode == MOCK_AUTH_TICKET_REFUSE || max < MOCK_AUTH_TICKET_BYTES) return k_HAuthTicketInvalid;
-        if (authTicketMode == MOCK_AUTH_TICKET_ISSUE)
-        {
-            std::memcpy(ticket, MockAuthTicket, MOCK_AUTH_TICKET_BYTES);
-            *bytes = MOCK_AUTH_TICKET_BYTES;
-        }
         forwarded.issuedTicket = ++lastTicket;
+        // An empty ticket gets a handle and no bytes.
+        if (authTicketMode == MOCK_AUTH_TICKET_EMPTY) return lastTicket;
+        std::memcpy(ticket, MockAuthTicket, MOCK_AUTH_TICKET_BYTES);
+        *bytes = MOCK_AUTH_TICKET_BYTES;
         return lastTicket;
     }
     void CancelAuthTicket(HAuthTicket ticket) override
@@ -307,10 +306,12 @@ public:
     }
     // Players with an authentication session; Steam refuses a second one as a duplicate.
     std::set<uint64>        authSessions;
-    EBeginAuthSessionResult BeginAuthSession(const void*, int bytes, CSteamID player) override
+    EBeginAuthSessionResult BeginAuthSession(const void* ticket, int bytes, CSteamID player) override
     {
         forwarded.beganSteamID = player.ConvertToUint64();
         forwarded.beganBytes   = uint32_t(bytes);
+        // Only the ticket the fixture issues is well formed.
+        if (bytes != MOCK_AUTH_TICKET_BYTES || std::memcmp(ticket, MockAuthTicket, MOCK_AUTH_TICKET_BYTES)) return k_EBeginAuthSessionResultInvalidTicket;
         if (authSessions.contains(player.ConvertToUint64())) return k_EBeginAuthSessionResultDuplicateRequest;
         if (beginAuthSessionResult == k_EBeginAuthSessionResultOK) authSessions.insert(player.ConvertToUint64());
         return beginAuthSessionResult;

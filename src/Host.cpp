@@ -7,9 +7,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
-#include <unordered_set>
 #include <vector>
 
 // The client event has the same layout on every supported platform; authTicket and result were
@@ -76,6 +76,14 @@ struct AuthTicket
     SteamBridgeAuthTicketHandle handle;
     HAuthTicket                 native;
 };
+// A player's authentication session on the game server. An ended session stays listed until the
+// next game server dispatch, which drops the responses Steam queued for it: Steam's responses name
+// only the player, so a session begun again before that would receive them.
+struct AuthSession
+{
+    uint64_t player;
+    bool     ended;
+};
 struct Host
 {
     platform::Module               module{};
@@ -114,10 +122,11 @@ struct Host
     ISteamNetworkingUtils*                               utils{};
     bool                                                 utilsFromServer{};
     std::vector<std::unique_ptr<SteamBridgeFakeUDPPort>> ports;
-    // Session tickets the client has not cancelled, and the players whose authentication
-    // sessions the game server began and has not ended.
-    std::vector<AuthTicket>      authTickets;
-    std::unordered_set<uint64_t> authSessions;
+    // Session tickets the client has not cancelled, and the game server's authentication sessions.
+    // Vectors like the other containers here: MSVC's unordered containers allocate even when
+    // empty, and Host is reset during shutdown.
+    std::vector<AuthTicket>  authTickets;
+    std::vector<AuthSession> authSessions;
 } host;
 // The last session ticket handle issued. Handles are never reused, not even after a restart.
 SteamBridgeAuthTicketHandle lastAuthTicket{};
@@ -138,7 +147,17 @@ AuthTicket* FindAuthTicket(HAuthTicket native)
     auto ticket = std::find_if(host.authTickets.begin(), host.authTickets.end(), [&](const AuthTicket& issued) { return issued.native == native; });
     return ticket == host.authTickets.end() ? nullptr : &*ticket;
 }
-bool IsAuthSessionOpen(CSteamID player) { return host.authSessions.contains(player.ConvertToUint64()); }
+// The listed authentication session of player, open or ended, or nullptr.
+AuthSession* FindAuthSession(uint64_t player)
+{
+    auto session = std::find_if(host.authSessions.begin(), host.authSessions.end(), [&](const AuthSession& listed) { return listed.player == player; });
+    return session == host.authSessions.end() ? nullptr : &*session;
+}
+bool IsAuthSessionOpen(CSteamID player)
+{
+    const AuthSession* session = FindAuthSession(player.ConvertToUint64());
+    return session && !session->ended;
+}
 struct HostCallback final : CCallbackBase
 {
     int size;
@@ -347,34 +366,45 @@ void CancelAuthTickets()
         host.user->CancelAuthTicket(ticket.native);
     host.authTickets.clear();
 }
-// Ends the authentication sessions the game server still holds before it shuts down.
+// Ends the authentication sessions the game server still holds before it shuts down. They stay
+// listed as ended, so the next game server drops the responses Steam queued for them.
 void EndAuthSessions()
 {
-    for (uint64_t player : host.authSessions)
-        host.server->EndAuthSession(CSteamID(uint64(player)));
-    host.authSessions.clear();
+    for (AuthSession& session : host.authSessions)
+    {
+        if (!session.ended) host.server->EndAuthSession(CSteamID(uint64(session.player)));
+        session.ended = true;
+    }
+}
+// Called after a game server dispatch, which has delivered and dropped every response Steam
+// queued for an ended session; their players may begin again.
+void ForgetEndedAuthSessions()
+{
+    std::erase_if(host.authSessions, [](const AuthSession& session) { return session.ended; });
 }
 // Gives a ticket Steam issued a new handle. Returns SB_AUTH_TICKET_INVALID when the handles are
 // used up or the ticket could not be recorded.
 SteamBridgeAuthTicketHandle AddAuthTicket(HAuthTicket native)
 {
     if (lastAuthTicket == UINT32_MAX) return SB_AUTH_TICKET_INVALID;
+    const SteamBridgeAuthTicketHandle next = lastAuthTicket + 1;
     try
     {
-        host.authTickets.push_back({lastAuthTicket + 1, native});
+        host.authTickets.push_back({next, native});
     }
     catch (...)
     {
         return SB_AUTH_TICKET_INVALID;
     }
-    return ++lastAuthTicket;
+    lastAuthTicket = next;
+    return next;
 }
-// Records that the game server has an authentication session for player; false when it could not.
+// Lists an open authentication session for player; false when it could not.
 bool TrackAuthSession(uint64_t player)
 {
     try
     {
-        host.authSessions.insert(player);
+        host.authSessions.push_back({player, false});
     }
     catch (...)
     {
@@ -637,10 +667,9 @@ SteamBridgeStatus SteamBridge_UserTerminateGameConnection(uint32_t serverIP, uin
 }
 SteamBridgeStatus SteamBridge_UserGetAuthSessionTicket(uint64_t serverSteamID, void* ticket, uint32_t capacity, uint32_t* bytes, SteamBridgeAuthTicketHandle* handle)
 {
-    if (!bytes || !handle) return SB_INVALID_ARGUMENT;
-    *bytes  = 0;
-    *handle = SB_AUTH_TICKET_INVALID;
-    if (!ticket || !capacity || !CSteamID(uint64(serverSteamID)).IsValid()) return SB_INVALID_ARGUMENT;
+    if (bytes) *bytes = 0;
+    if (handle) *handle = SB_AUTH_TICKET_INVALID;
+    if (!bytes || !handle || !ticket || !capacity || !CSteamID(uint64(serverSteamID)).IsValid()) return SB_INVALID_ARGUMENT;
     if (!host.user) return SB_UNAVAILABLE;
     SteamNetworkingIdentity server{};
     server.SetSteamID64(serverSteamID);
@@ -663,11 +692,12 @@ SteamBridgeStatus SteamBridge_UserGetAuthSessionTicket(uint64_t serverSteamID, v
 SteamBridgeStatus SteamBridge_UserCancelAuthTicket(SteamBridgeAuthTicketHandle handle)
 {
     if (handle == SB_AUTH_TICKET_INVALID || handle > lastAuthTicket) return SB_INVALID_ARGUMENT;
-    auto ticket = std::find_if(host.authTickets.begin(), host.authTickets.end(), [&](const AuthTicket& issued) { return issued.handle == handle; });
-    // Cancelled before, or by the client's shutdown.
-    if (ticket == host.authTickets.end()) return SB_OK;
-    host.user->CancelAuthTicket(ticket->native);
-    host.authTickets.erase(ticket);
+    // A ticket cancelled before, or by the client's shutdown, is no longer listed.
+    std::erase_if(host.authTickets, [&](const AuthTicket& ticket) {
+        if (ticket.handle != handle) return false;
+        host.user->CancelAuthTicket(ticket.native);
+        return true;
+    });
     return SB_OK;
 }
 SteamBridgeStatus SteamBridge_UserAdvertiseGame(uint64_t serverSteamID, uint32_t serverIP, uint16_t serverPort)
@@ -839,6 +869,7 @@ void     SteamBridge_ServerRunCallbacks()
     ++host.dispatchDepth;
     host.serverRunCallbacks();
     --host.dispatchDepth;
+    if (!host.dispatchDepth) ForgetEndedAuthSessions();
     RunPendingShutdown();
 }
 void SteamBridge_ServerSetCallback(SteamBridgeServerCallback callback, void* user)
@@ -941,20 +972,26 @@ SteamBridgeStatus SteamBridge_ServerBeginAuthSession(uint64_t steamID, const voi
     *result = SB_AUTH_SESSION_NOT_ASKED;
     if (!ticket || !bytes || bytes > INT32_MAX || !CSteamID(uint64(steamID)).IsValid()) return SB_INVALID_ARGUMENT;
     if (!host.server) return SB_UNAVAILABLE;
-    // The player is tracked before Steam begins the session, so a session Steam began is always
-    // tracked. A rejected request leaves an earlier session of the player open.
-    const bool wasOpen = host.authSessions.contains(steamID);
-    if (!TrackAuthSession(steamID)) return SB_FAILED;
+    const AuthSession* session = FindAuthSession(steamID);
+    // The player's session ended since the last game server dispatch, which has yet to drop the
+    // responses Steam queued for it.
+    if (session && session->ended) return SB_FAILED;
+    // The player is listed before Steam begins the session, so a session Steam began is always
+    // listed. A rejected request leaves an earlier session of the player open.
+    const bool wasOpen = session != nullptr;
+    if (!wasOpen && !TrackAuthSession(steamID)) return SB_FAILED;
     *result          = host.server->BeginAuthSession(ticket, int(bytes), CSteamID(uint64(steamID)));
     const bool begun = *result == k_EBeginAuthSessionResultOK;
-    if (!begun && !wasOpen) host.authSessions.erase(steamID);
+    if (!begun && !wasOpen) std::erase_if(host.authSessions, [&](const AuthSession& listed) { return listed.player == steamID; });
     return begun ? SB_OK : SB_FAILED;
 }
 SteamBridgeStatus SteamBridge_ServerEndAuthSession(uint64_t steamID)
 {
+    AuthSession* session = FindAuthSession(steamID);
     // Never begun, ended before, or ended by the game server's shutdown.
-    if (!host.authSessions.erase(steamID)) return SB_OK;
+    if (!session || session->ended) return SB_OK;
     host.server->EndAuthSession(CSteamID(uint64(steamID)));
+    session->ended = true;
     return SB_OK;
 }
 SteamBridgeStatus SteamBridge_ServerUpdateUserData(uint64_t steamID, const char* name, uint32_t score)

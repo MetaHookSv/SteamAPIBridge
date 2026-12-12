@@ -704,11 +704,17 @@ void ClientSessionTickets(const char* mock)
     SteamBridge_HostSetClientCallback(OnClient, &events);
     assert(SB_OK == SteamBridge_HostInit(mock, 1));
     char                        ticket[SB_AUTH_TICKET_BYTES]{};
-    uint32_t                    bytes{};
-    SteamBridgeAuthTicketHandle handle{};
+    uint32_t                    bytes  = 1;
+    SteamBridgeAuthTicketHandle handle = 1;
     assert(SB_INVALID_ARGUMENT == SteamBridge_UserGetAuthSessionTicket(GameServerSteamID, nullptr, sizeof(ticket), &bytes, &handle));
+    assert(0 == bytes && SB_AUTH_TICKET_INVALID == handle);
+    // A missing output still clears the other one.
+    handle = 1;
     assert(SB_INVALID_ARGUMENT == SteamBridge_UserGetAuthSessionTicket(GameServerSteamID, ticket, sizeof(ticket), nullptr, &handle));
+    assert(SB_AUTH_TICKET_INVALID == handle);
+    bytes = 1;
     assert(SB_INVALID_ARGUMENT == SteamBridge_UserGetAuthSessionTicket(GameServerSteamID, ticket, sizeof(ticket), &bytes, nullptr));
+    assert(0 == bytes);
     CheckNoAuthTicket(SB_INVALID_ARGUMENT, GameServerSteamID, 0);
     // Every ticket is bound to a game server.
     CheckNoAuthTicket(SB_INVALID_ARGUMENT, 0, SB_AUTH_TICKET_BYTES);
@@ -784,7 +790,7 @@ SteamBridgeStatus BeginAuthSession(int32_t& result) { return SteamBridge_ServerB
 
 // The game server begins and ends authentication sessions and reports every verdict Steam gives
 // while a session is open. A verdict for a session that ended, also by the game server's
-// shutdown, is dropped.
+// shutdown, is dropped, and the player begins again only after the dispatch that drops it.
 void ServerAuthSessions(const char* mock)
 {
     assert(SB_OK == SteamBridge_HostInit(mock, 0));
@@ -802,6 +808,11 @@ void ServerAuthSessions(const char* mock)
     assert(SB_INVALID_ARGUMENT == SteamBridge_ServerBeginAuthSession(PlayerSteamID, MockAuthTicket, 0, &result));
 
     // Steam rejects a malformed ticket at once and opens no session, so its verdict is dropped.
+    // The fixture accepts only its own ticket, so the bytes reach Steam unchanged.
+    constexpr char OtherTicket[] = "nope";
+    static_assert(sizeof(OtherTicket) == sizeof(MockAuthTicket));
+    assert(SB_FAILED == SteamBridge_ServerBeginAuthSession(PlayerSteamID, OtherTicket, MOCK_AUTH_TICKET_BYTES, &result));
+    assert(k_EBeginAuthSessionResultInvalidTicket == result);
     mock::setBeginAuthSession(k_EBeginAuthSessionResultInvalidTicket);
     assert(SB_FAILED == BeginAuthSession(result) && k_EBeginAuthSessionResultInvalidTicket == result);
     QueueAuthSessionResponse(k_EAuthSessionResponseAuthTicketInvalid);
@@ -824,19 +835,27 @@ void ServerAuthSessions(const char* mock)
     SteamBridge_ServerRunCallbacks();
     CheckAuthSessionResponse(events, 3, k_EAuthSessionResponseLoggedInElseWhere);
 
-    // Ending the session drops its late verdicts, and ending it again does not reach Steam.
+    // Ending the session drops its late verdicts, also one Steam queued before the end, and ending
+    // it again does not reach Steam. The player cannot begin again before the next dispatch has
+    // dropped them, or the new session would receive them.
     const int ended = forwarded()->sessionsEnded;
+    QueueAuthSessionResponse(k_EAuthSessionResponseOK);
     assert(SB_OK == SteamBridge_ServerEndAuthSession(PlayerSteamID));
     assert(ended + 1 == forwarded()->sessionsEnded && PlayerSteamID == forwarded()->endedSteamID);
     assert(SB_OK == SteamBridge_ServerEndAuthSession(PlayerSteamID));
     assert(ended + 1 == forwarded()->sessionsEnded);
+    assert(SB_FAILED == BeginAuthSession(result) && SB_AUTH_SESSION_NOT_ASKED == result);
     QueueAuthSessionResponse(k_EAuthSessionResponseAuthTicketCanceled);
     SteamBridge_ServerRunCallbacks();
     assert(3 == events.count);
+    // After that dispatch the player begins again and receives the new session's verdict.
+    assert(SB_OK == BeginAuthSession(result) && k_EBeginAuthSessionResultOK == result);
+    QueueAuthSessionResponse(k_EAuthSessionResponseOK);
+    SteamBridge_ServerRunCallbacks();
+    CheckAuthSessionResponse(events, 4, k_EAuthSessionResponseOK);
 
     // The game server's shutdown ends the sessions it holds; a verdict still queued then is
-    // dropped by the next game server.
-    assert(SB_OK == BeginAuthSession(result));
+    // dropped by the next game server, before whose first dispatch the player cannot begin again.
     QueueAuthSessionResponse(k_EAuthSessionResponseOK);
     SteamBridge_ServerShutdown();
     assert(ended + 2 == forwarded()->sessionsEnded && PlayerSteamID == forwarded()->endedSteamID);
@@ -844,10 +863,13 @@ void ServerAuthSessions(const char* mock)
     assert(ended + 2 == forwarded()->sessionsEnded);
     assert(SB_UNAVAILABLE == BeginAuthSession(result) && SB_AUTH_SESSION_NOT_ASKED == result);
     assert(SB_OK == SteamBridge_ServerInit(0, 27015, 27015, SB_SERVER_MODE_SECURE, "1.0"));
+    assert(SB_FAILED == BeginAuthSession(result) && SB_AUTH_SESSION_NOT_ASKED == result);
     SteamBridge_ServerRunCallbacks();
-    assert(3 == events.count && 0 == mock::stat(MOCK_HOST_QUEUED));
+    assert(4 == events.count && 0 == mock::stat(MOCK_HOST_QUEUED));
+    assert(SB_OK == BeginAuthSession(result) && k_EBeginAuthSessionResultOK == result);
     SteamBridge_ServerSetCallback(nullptr, nullptr);
     SteamBridge_HostShutdown();
+    assert(ended + 3 == forwarded()->sessionsEnded);
 }
 
 int main(int argc, char** argv)
