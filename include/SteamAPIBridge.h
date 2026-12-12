@@ -109,17 +109,19 @@ extern "C"
         SB_CLIENT_GAMESERVER_CHANGE         = 2,
         SB_CLIENT_OVERLAY                   = 3,
         SB_CLIENT_NEW_URL_LAUNCH_PARAMETERS = 4,
-        SB_CLIENT_RICH_PRESENCE_JOIN        = 5
+        SB_CLIENT_RICH_PRESENCE_JOIN        = 5,
+        SB_CLIENT_AUTH_TICKET_RESPONSE      = 6
     };
     enum
     {
-        SB_SERVER_LOGON_SUCCESS  = 1,
-        SB_SERVER_LOGON_FAILURE  = 2,
-        SB_SERVER_POLICY         = 3,
-        SB_SERVER_CLIENT_APPROVE = 4,
-        SB_SERVER_CLIENT_DENY    = 5,
-        SB_SERVER_CLIENT_KICK    = 6,
-        SB_SERVER_FAKE_IP_RESULT = 7
+        SB_SERVER_LOGON_SUCCESS         = 1,
+        SB_SERVER_LOGON_FAILURE         = 2,
+        SB_SERVER_POLICY                = 3,
+        SB_SERVER_CLIENT_APPROVE        = 4,
+        SB_SERVER_CLIENT_DENY           = 5,
+        SB_SERVER_CLIENT_KICK           = 6,
+        SB_SERVER_FAKE_IP_RESULT        = 7,
+        SB_SERVER_AUTH_SESSION_RESPONSE = 8
     };
     // Values of Steamworks EServerMode.
     enum
@@ -137,6 +139,8 @@ extern "C"
 
     // serverIP/serverPort are copied from Steam's ClientGameServerDeny_t unchanged.
     // friendSteamID and connect are copied from GameRichPresenceJoinRequested_t.
+    // SB_CLIENT_AUTH_TICKET_RESPONSE sets authTicket, the SteamBridge_UserGetAuthSessionTicket
+    // handle it answers, and result, the Steam EResult of GetAuthSessionTicketResponse_t.
     typedef struct SteamBridgeClientEvent
     {
         uint32_t kind;
@@ -149,8 +153,13 @@ extern "C"
         char     password[SB_CLIENT_SERVER_BYTES];
         uint64_t friendSteamID;
         char     connect[SB_CLIENT_CONNECT_BYTES];
+        uint32_t authTicket;
+        int32_t  result;
     } SteamBridgeClientEvent;
-    // result is the Steam EResult of a logon failure or a FakeIP request; reason is the EDenyReason of a deny or kick.
+    // result is the Steam EResult of a logon failure or a FakeIP request, or the
+    // EAuthSessionResponse of an authentication session; reason is the EDenyReason of a deny or
+    // kick. SB_SERVER_AUTH_SESSION_RESPONSE copies ValidateAuthTicketResponse_t into steamID,
+    // ownerSteamID (different when the game is borrowed) and result.
     typedef struct SteamBridgeServerEvent
     {
         uint32_t kind;
@@ -255,6 +264,48 @@ extern "C"
     // *result receives the Steam EResult of the request (k_EResultBusy while it is pending). On
     // k_EResultOK, *ip and up to count ports from firstPort are written; otherwise they are cleared.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_ServerGetFakeIP(int32_t firstPort, int32_t* result, uint32_t* ip, uint16_t* ports, uint32_t count);
+
+    // Session tickets (ISteamUser::GetAuthSessionTicket, ISteamGameServer::BeginAuthSession), host
+    // mode. They authenticate a player to a game server by SteamID, for routes where the IPv4-bound
+    // ticket of SteamBridge_UserInitiateGameConnection does not apply. Call them on the host's main
+    // thread.
+    typedef uint32_t SteamBridgeAuthTicketHandle;
+    enum
+    {
+        SB_AUTH_TICKET_INVALID = 0,
+        // The ticket buffer size Steam's documentation suggests. Steam cannot report the size a
+        // ticket needs; a larger buffer is accepted.
+        SB_AUTH_TICKET_BYTES = 1024,
+        // The *result of SteamBridge_ServerBeginAuthSession when Steam was not asked. Steam's
+        // k_EBeginAuthSessionResultOK is 0, so zero cannot mean "not asked".
+        SB_AUTH_SESSION_NOT_ASKED = -1
+    };
+    // Writes a ticket that only the game server serverSteamID accepts, and *bytes its length. Take
+    // serverSteamID from a source the client trusts, not from the server's own reply. *handle
+    // names the ticket in SB_CLIENT_AUTH_TICKET_RESPONSE, which reports when Steam has registered it,
+    // and in SteamBridge_UserCancelAuthTicket. Handles are never reused, not even after a restart.
+    // A serverSteamID that is not a valid SteamID is SB_INVALID_ARGUMENT, so every ticket is bound to
+    // its server. SB_FAILED: Steam issued no ticket, or one that does not fit capacity. Failures
+    // clear the outputs that are not NULL.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_UserGetAuthSessionTicket(uint64_t serverSteamID, void* ticket, uint32_t capacity, uint32_t* bytes, SteamBridgeAuthTicketHandle* handle);
+    // Cancels a ticket when the game with its server ends; the server then receives
+    // k_EAuthSessionResponseAuthTicketCanceled. Cancelling a ticket again, also after the client
+    // session shut down and cancelled it, is harmless; a handle never issued is SB_INVALID_ARGUMENT.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_UserCancelAuthTicket(SteamBridgeAuthTicketHandle handle);
+    // Starts validating the ticket of the player steamID. *result receives Steam's
+    // EBeginAuthSessionResult, or SB_AUTH_SESSION_NOT_ASKED, and anything but
+    // k_EBeginAuthSessionResultOK returns SB_FAILED. OK only means the ticket is well formed:
+    // SB_SERVER_AUTH_SESSION_RESPONSE reports Steam's verdict, and again whenever it changes until
+    // the session ends (a VAC ban, a cancelled ticket). Steam's responses name only the player, so
+    // after the player's session ends the next begin waits for a SteamBridge_ServerRunCallbacks that
+    // drops the responses queued for the ended session: until then SB_FAILED with
+    // SB_AUTH_SESSION_NOT_ASKED; retry after it.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_ServerBeginAuthSession(uint64_t steamID, const void* ticket, uint32_t bytes, int32_t* result);
+    // Ends the session begun for steamID. The responses Steam queued for it before the next
+    // SteamBridge_ServerRunCallbacks returns are dropped; one Steam sends later, after the player
+    // began again, cannot be told apart. Ending a session that is not open, also after the game
+    // server shut down and ended it, is harmless.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_ServerEndAuthSession(uint64_t steamID);
 
     // FakeIP datagrams (ISteamNetworkingFakeUDPPort), host mode. IPv4 addresses and ports are in
     // host byte order, as in Steam's SteamNetworkingIPAddr. A client port belongs to the client
@@ -491,9 +542,11 @@ extern "C"
         SB_SNS_CAP_REAL_TIME_STATUS         = 0x8,  // SteamBridge_SNSGetConnectionRealTimeStatus.
         SB_SNS_CAP_FAKE_NETWORK             = 0x10, // The SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_* keys.
         SB_SNS_CAP_TRANSPORT_AUTHENTICATION = 0x20, // SteamBridge_SNSInitAuthentication and SteamBridge_SNSGetAuthenticationStatus.
-        // Features the bridge does not implement yet; always clear.
-        SB_SNS_CAP_P2P            = 0x40,
-        SB_SNS_CAP_SDR            = 0x80,
+        SB_SNS_CAP_P2P                      = 0x40, // Not implemented yet; always clear.
+        SB_SNS_CAP_SDR                      = 0x80, // Not implemented yet; always clear.
+        // The session's half of session tickets: SteamBridge_UserGetAuthSessionTicket and
+        // SteamBridge_UserCancelAuthTicket for the client, SteamBridge_ServerBeginAuthSession and
+        // SteamBridge_ServerEndAuthSession for the game server.
         SB_SNS_CAP_SESSION_TICKET = 0x100
     };
     // Writes the SB_SNS_CAP_* bits of the session gameServer selects. SB_UNAVAILABLE, with

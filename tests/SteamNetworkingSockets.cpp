@@ -26,7 +26,7 @@ struct Fixture
     SetAuthenticationFn setAuthentication;
     ConfigReadFaultFn   configReadFault;
 };
-constexpr uint64_t ServerCapabilities = SB_SNS_CAP_IP_LISTEN | SB_SNS_CAP_IPV6 | SB_SNS_CAP_REAL_TIME_STATUS | SB_SNS_CAP_TRANSPORT_AUTHENTICATION | SB_SNS_CAP_FAKE_NETWORK;
+constexpr uint64_t ServerCapabilities = SB_SNS_CAP_IP_LISTEN | SB_SNS_CAP_IPV6 | SB_SNS_CAP_REAL_TIME_STATUS | SB_SNS_CAP_TRANSPORT_AUTHENTICATION | SB_SNS_CAP_FAKE_NETWORK | SB_SNS_CAP_SESSION_TICKET;
 constexpr uint64_t ClientCapabilities = ServerCapabilities | SB_SNS_CAP_IP_CONNECT;
 constexpr uint32_t UnknownRole        = 2;
 // Arguments of MockHostSetSNSInterfaces.

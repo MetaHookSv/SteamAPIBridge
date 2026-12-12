@@ -138,6 +138,8 @@ struct Session
     std::unordered_map<SteamBridgeSNSLease, SteamNetworkingMessage_t*> leases;
     SteamBridgeSNSCallback                                             callback{};
     void*                                                              callbackUser{};
+    // SB_SNS_CAP_* bits the host session provides outside SteamNetworkingSockets.
+    uint64_t hostCapabilities{};
 } sessions[2];
 uint32_t RoleOf(const Session& session) { return uint32_t(&session - sessions); }
 
@@ -173,11 +175,11 @@ template <class F> SteamBridgeStatus WithConnection(SteamBridgeSNSConnectionHand
 template <class F> SteamBridgeStatus WithListener(SteamBridgeSNSListenSocketHandle listener, F fn) { return WithHandle(&Session::listeners, listener, fn); }
 template <class F> SteamBridgeStatus WithPollGroup(SteamBridgeSNSPollGroupHandle group, F fn) { return WithHandle(&Session::pollGroups, group, fn); }
 
-// The SB_SNS_CAP_* bits a running session supports. P2P, SDR and session tickets are not
-// implemented, so their bits stay clear.
+// The SB_SNS_CAP_* bits a running session supports. P2P and SDR are not implemented, so their
+// bits stay clear.
 uint64_t CapabilityBits(const Session& session)
 {
-    uint64_t capabilities = SB_SNS_CAP_IP_LISTEN | SB_SNS_CAP_IPV6 | SB_SNS_CAP_REAL_TIME_STATUS | SB_SNS_CAP_TRANSPORT_AUTHENTICATION;
+    uint64_t capabilities = SB_SNS_CAP_IP_LISTEN | SB_SNS_CAP_IPV6 | SB_SNS_CAP_REAL_TIME_STATUS | SB_SNS_CAP_TRANSPORT_AUTHENTICATION | session.hostCapabilities;
     // Only the client connects out.
     if (RoleOf(session) == ClientRole) capabilities |= SB_SNS_CAP_IP_CONNECT;
     // The fake packet settings are global and go through whichever session has the utilities.
@@ -392,10 +394,11 @@ SteamBridgeStatus Receive(HandleTable Session::* table, uint32_t id, SteamBridge
 }
 } // namespace
 
-void sns::StartSession(bool gameServer, ISteamNetworkingSockets* sockets, ISteamNetworkingUtils* utils)
+void sns::StartSession(bool gameServer, ISteamNetworkingSockets* sockets, ISteamNetworkingUtils* utils, uint64_t hostCapabilities)
 {
-    sessions[gameServer].sockets = sockets;
-    sessions[gameServer].utils   = utils;
+    sessions[gameServer].sockets          = sockets;
+    sessions[gameServer].utils            = utils;
+    sessions[gameServer].hostCapabilities = hostCapabilities;
 }
 void sns::StopSession(bool gameServer)
 {
