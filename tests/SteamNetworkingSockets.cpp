@@ -4,6 +4,7 @@
 #include <steam/steam_api.h>
 #include <cassert>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace
@@ -13,12 +14,21 @@ constexpr int64_t  UserData = INT64_C(0x123456789);
 using StatFn                = int(S_CALLTYPE*)(int);
 using ForwardedFn           = const MockHostForwardedData*(S_CALLTYPE*)();
 using SendResultFn          = void(S_CALLTYPE*)(int);
+using SetInterfacesFn       = void(S_CALLTYPE*)(int, int, int);
+using SetAuthenticationFn   = void(S_CALLTYPE*)(int, int, const char*);
 struct Fixture
 {
-    StatFn       stat;
-    ForwardedFn  forwarded;
-    SendResultFn sendResult;
+    StatFn              stat;
+    ForwardedFn         forwarded;
+    SendResultFn        sendResult;
+    SetInterfacesFn     setInterfaces;
+    SetAuthenticationFn setAuthentication;
 };
+constexpr uint64_t ServerCapabilities = SB_SNS_CAP_IP_LISTEN | SB_SNS_CAP_IPV6 | SB_SNS_CAP_REAL_TIME_STATUS | SB_SNS_CAP_TRANSPORT_AUTHENTICATION | SB_SNS_CAP_FAKE_NETWORK;
+constexpr uint64_t ClientCapabilities = ServerCapabilities | SB_SNS_CAP_IP_CONNECT;
+constexpr uint32_t UnknownRole        = 2;
+// Arguments of MockHostSetSNSInterfaces.
+constexpr int Missing = 0, Present = 1;
 struct Events
 {
     SteamBridgeSNSEvent last{};
@@ -335,6 +345,191 @@ void Restart(const Fixture& f, const char* runtime, Scenario& s, const SteamBrid
     SteamBridge_HostShutdown();
     assert(0 == f.stat(MOCK_SNS_HANDLES) && 0 == f.stat(MOCK_SNS_MESSAGES) && 0 == f.stat(MOCK_HOST_CALLBACKS));
 }
+void CheckCapabilities(uint32_t role, SteamBridgeStatus expectedResult, uint64_t expectedCapabilities)
+{
+    uint64_t capabilities = UINT64_MAX;
+    assert(expectedResult == SteamBridge_SNSGetCapabilities(role, &capabilities));
+    assert(expectedCapabilities == capabilities);
+}
+// Calls SteamBridge_SNSInitAuthentication or SteamBridge_SNSGetAuthenticationStatus with an output
+// full of garbage. Whatever they return, they must write the whole status and terminate its text.
+using AuthenticationFn = SteamBridgeStatus(STEAMBRIDGE_CALL*)(uint32_t, SteamBridgeSNSAuthenticationStatus*);
+void CheckAuthenticationCall(AuthenticationFn call, uint32_t role, SteamBridgeStatus expectedResult, int32_t expectedAvailability, const std::string& expectedDebug)
+{
+    SteamBridgeSNSAuthenticationStatus status;
+    std::memset(&status, 'x', sizeof(status));
+    assert(expectedResult == call(role, &status));
+    assert(0 == status.debug[sizeof(status.debug) - 1]);
+    assert(expectedAvailability == status.availability && expectedDebug == status.debug);
+}
+void CheckInitAuthentication(uint32_t role, SteamBridgeStatus expectedResult, int32_t expectedAvailability, const std::string& expectedDebug)
+{
+    CheckAuthenticationCall(SteamBridge_SNSInitAuthentication, role, expectedResult, expectedAvailability, expectedDebug);
+}
+void CheckGetAuthenticationStatus(uint32_t role, SteamBridgeStatus expectedResult, int32_t expectedAvailability, const std::string& expectedDebug)
+{
+    CheckAuthenticationCall(SteamBridge_SNSGetAuthenticationStatus, role, expectedResult, expectedAvailability, expectedDebug);
+}
+void StartClient(const char* runtime) { assert(SB_OK == SteamBridge_HostInit(runtime, 1)); }
+void StartDedicated(const char* runtime) { assert(SB_OK == SteamBridge_HostInit(runtime, 0)); }
+void StartServer() { assert(SB_OK == SteamBridge_ServerInit(0, 27015, 27016, SB_SERVER_MODE_SECURE, "1")); }
+int  AuthenticationInits(const Fixture& f, uint32_t role) { return f.forwarded()->snsAuthenticationInits[role]; }
+
+// NULL outputs and unknown roles are refused, whether or not the sessions run.
+void CheckBadArguments()
+{
+    for (uint32_t role : {Client, Server})
+    {
+        assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetCapabilities(role, nullptr));
+        assert(SB_INVALID_ARGUMENT == SteamBridge_SNSInitAuthentication(role, nullptr));
+        assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetAuthenticationStatus(role, nullptr));
+    }
+    CheckCapabilities(UnknownRole, SB_INVALID_ARGUMENT, 0);
+    CheckInitAuthentication(UnknownRole, SB_INVALID_ARGUMENT, 0, "");
+    CheckGetAuthenticationStatus(UnknownRole, SB_INVALID_ARGUMENT, 0, "");
+}
+// Without a running session every call is SB_UNAVAILABLE and reports zero.
+void CheckRoleUnavailable(uint32_t role)
+{
+    CheckCapabilities(role, SB_UNAVAILABLE, 0);
+    CheckInitAuthentication(role, SB_UNAVAILABLE, 0, "");
+    CheckGetAuthenticationStatus(role, SB_UNAVAILABLE, 0, "");
+}
+void CheckNoSessions()
+{
+    CheckRoleUnavailable(Client);
+    CheckRoleUnavailable(Server);
+    CheckBadArguments();
+}
+
+// Initialization reaches only the session it names, and each session has its own status.
+void CheckAuthenticationRoleIsolation(const Fixture& f)
+{
+    const int clientInits = AuthenticationInits(f, Client), serverInits = AuthenticationInits(f, Server);
+    CheckGetAuthenticationStatus(Client, SB_OK, SB_SNS_AVAILABILITY_NEVER_TRIED, "");
+    CheckInitAuthentication(Client, SB_OK, SB_SNS_AVAILABILITY_ATTEMPTING, "");
+    assert(clientInits + 1 == AuthenticationInits(f, Client) && serverInits == AuthenticationInits(f, Server));
+    CheckGetAuthenticationStatus(Server, SB_OK, SB_SNS_AVAILABILITY_NEVER_TRIED, "");
+
+    CheckInitAuthentication(Server, SB_OK, SB_SNS_AVAILABILITY_ATTEMPTING, "");
+    assert(clientInits + 1 == AuthenticationInits(f, Client) && serverInits + 1 == AuthenticationInits(f, Server));
+}
+// A problem Steam reports is SB_FAILED with its diagnostics, and initializing again retries.
+void CheckAuthenticationRetry(const Fixture& f)
+{
+    f.setAuthentication(Server, SB_SNS_AVAILABILITY_FAILED, "No certificate");
+    CheckGetAuthenticationStatus(Server, SB_FAILED, SB_SNS_AVAILABILITY_FAILED, "No certificate");
+    CheckGetAuthenticationStatus(Client, SB_OK, SB_SNS_AVAILABILITY_ATTEMPTING, "");
+    CheckInitAuthentication(Server, SB_FAILED, SB_SNS_AVAILABILITY_RETRYING, "No certificate");
+    CheckGetAuthenticationStatus(Client, SB_OK, SB_SNS_AVAILABILITY_ATTEMPTING, "");
+    f.setAuthentication(Server, SB_SNS_AVAILABILITY_CURRENT, "Ready");
+    CheckGetAuthenticationStatus(Server, SB_OK, SB_SNS_AVAILABILITY_CURRENT, "Ready");
+}
+// Steam may fill its whole diagnostics buffer without a NUL; the bridge truncates the copy.
+void CheckAuthenticationTruncation(const Fixture& f)
+{
+    const std::string full(SB_SNS_AUTHENTICATION_DEBUG_BYTES, 'd');
+    f.setAuthentication(Client, SB_SNS_AVAILABILITY_CURRENT, full.c_str());
+    CheckGetAuthenticationStatus(Client, SB_OK, SB_SNS_AVAILABILITY_CURRENT, full.substr(0, SB_SNS_AUTHENTICATION_DEBUG_BYTES - 1));
+}
+
+// The client alone, then both sessions; the server shuts down and restarts without touching the
+// client, and restarted sessions start from a fresh authentication status.
+void CheckClientAndServer(const Fixture& f, const char* runtime)
+{
+    StartClient(runtime);
+    CheckCapabilities(Client, SB_OK, ClientCapabilities);
+    CheckRoleUnavailable(Server);
+    StartServer();
+    CheckCapabilities(Client, SB_OK, ClientCapabilities);
+    CheckCapabilities(Server, SB_OK, ServerCapabilities);
+    CheckBadArguments();
+    CheckAuthenticationRoleIsolation(f);
+    CheckAuthenticationRetry(f);
+    CheckAuthenticationTruncation(f);
+
+    SteamBridgeSNSAuthenticationStatus client{};
+    assert(SB_OK == SteamBridge_SNSGetAuthenticationStatus(Client, &client));
+    SteamBridge_ServerShutdown();
+    CheckRoleUnavailable(Server);
+    CheckCapabilities(Client, SB_OK, ClientCapabilities);
+    CheckGetAuthenticationStatus(Client, SB_OK, client.availability, client.debug);
+    StartServer();
+    CheckGetAuthenticationStatus(Server, SB_OK, SB_SNS_AVAILABILITY_NEVER_TRIED, "");
+    SteamBridge_HostShutdown();
+    CheckNoSessions();
+
+    StartClient(runtime);
+    CheckGetAuthenticationStatus(Client, SB_OK, SB_SNS_AVAILABILITY_NEVER_TRIED, "");
+    SteamBridge_HostShutdown();
+}
+// A dedicated server has only the game server session, and authenticates without a client.
+void CheckServerOnly(const Fixture& f, const char* runtime)
+{
+    StartDedicated(runtime);
+    CheckRoleUnavailable(Client);
+    CheckRoleUnavailable(Server);
+    StartServer();
+    CheckRoleUnavailable(Client);
+    CheckCapabilities(Server, SB_OK, ServerCapabilities);
+    const int clientInits = AuthenticationInits(f, Client);
+    CheckInitAuthentication(Server, SB_OK, SB_SNS_AVAILABILITY_ATTEMPTING, "");
+    assert(clientInits == AuthenticationInits(f, Client));
+    SteamBridge_HostShutdown();
+}
+// A session Steam gives no SteamNetworkingSockets has no capabilities and no authentication; the
+// other session is unaffected.
+void CheckMissingSockets(const Fixture& f, const char* runtime, uint32_t role)
+{
+    f.setInterfaces(role, Missing, Present);
+    StartClient(runtime);
+    StartServer();
+    CheckRoleUnavailable(role);
+    CheckCapabilities(role == Client ? Server : Client, SB_OK, role == Client ? ServerCapabilities : ClientCapabilities);
+    SteamBridge_HostShutdown();
+    f.setInterfaces(role, Present, Present);
+}
+// Fake network simulation is reported exactly while some session has the networking utilities.
+void CheckFakeNetworkFollowsUtilities(const Fixture& f, const char* runtime)
+{
+    constexpr uint64_t NoFakeNetwork = ~uint64_t(SB_SNS_CAP_FAKE_NETWORK);
+    // The client has none: they come and go with the game server's.
+    f.setInterfaces(Client, Present, Missing);
+    StartClient(runtime);
+    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoFakeNetwork);
+    StartServer();
+    CheckCapabilities(Client, SB_OK, ClientCapabilities);
+    assert(SB_OK == SteamBridge_SNSSetGlobalConfigValueInt32(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, 1));
+    SteamBridge_ServerShutdown();
+    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoFakeNetwork);
+    assert(SB_UNAVAILABLE == SteamBridge_SNSSetGlobalConfigValueInt32(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, 1));
+    StartServer();
+    CheckCapabilities(Client, SB_OK, ClientCapabilities);
+    SteamBridge_HostShutdown();
+    f.setInterfaces(Client, Present, Present);
+
+    // The game server has none: the client's serve it, and a dedicated server goes without.
+    f.setInterfaces(Server, Present, Missing);
+    StartClient(runtime);
+    StartServer();
+    CheckCapabilities(Server, SB_OK, ServerCapabilities);
+    SteamBridge_HostShutdown();
+    StartDedicated(runtime);
+    StartServer();
+    CheckCapabilities(Server, SB_OK, ServerCapabilities & NoFakeNetwork);
+    SteamBridge_HostShutdown();
+    f.setInterfaces(Server, Present, Present);
+}
+void RunCapabilities(const Fixture& f, const char* runtime)
+{
+    CheckNoSessions();
+    CheckClientAndServer(f, runtime);
+    CheckServerOnly(f, runtime);
+    CheckMissingSockets(f, runtime, Client);
+    CheckMissingSockets(f, runtime, Server);
+    CheckFakeNetworkFollowsUtilities(f, runtime);
+    assert(0 == f.stat(MOCK_HOST_CALLBACKS) && 0 == f.stat(MOCK_SNS_HANDLES));
+}
 void Run(const Fixture& f, const char* runtime, const SteamBridgeSNSAddress& ip, const char* ipText, const char* hostText, bool closeListener)
 {
     Scenario s;
@@ -358,8 +553,10 @@ int main(int argc, char** argv)
     auto module = platform::LoadRuntime(argv[1]);
     assert(module);
     Fixture f{platform::Resolve<StatFn>(module, "MockHostStat"), platform::Resolve<ForwardedFn>(module, "MockHostForwarded"),
-              platform::Resolve<SendResultFn>(module, "MockHostSetSNSSendResult")};
-    assert(f.stat && f.forwarded && f.sendResult);
+              platform::Resolve<SendResultFn>(module, "MockHostSetSNSSendResult"), platform::Resolve<SetInterfacesFn>(module, "MockHostSetSNSInterfaces"),
+              platform::Resolve<SetAuthenticationFn>(module, "MockHostSetSNSAuthentication")};
+    assert(f.stat && f.forwarded && f.sendResult && f.setInterfaces && f.setAuthentication);
+    RunCapabilities(f, argv[1]);
     SteamBridgeSNSAddress ipv4{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1}, 27015};
     SteamBridgeSNSAddress ipv6{{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 27016};
     Run(f, argv[1], ipv4, "192.0.2.1:27015", "192.0.2.1", false);
