@@ -28,9 +28,16 @@ struct Queued
 };
 std::vector<Queued> queue;
 
+// Reads the protected flags of any callback. A derived class may form a pointer to a protected
+// member of its base and apply it to a base object; casting the callback to Peek, which it is not,
+// would be undefined behavior.
 struct Peek : CCallbackBase
 {
-    static bool GameServer(CCallbackBase* callback) { return static_cast<Peek*>(callback)->m_nCallbackFlags & k_ECallbackFlagsGameServer; }
+    static bool GameServer(const CCallbackBase* callback)
+    {
+        constexpr auto flags = &Peek::m_nCallbackFlags;
+        return (callback->*flags & k_ECallbackFlagsGameServer) != 0;
+    }
 };
 void Dispatch(bool gameServer)
 {
