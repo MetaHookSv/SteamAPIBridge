@@ -394,7 +394,7 @@ public:
 SteamNetworkingFakeIPResult_t fakeIP{};
 
 class NetworkingSockets;
-extern NetworkingSockets serverSockets;
+extern NetworkingSockets clientSockets, serverSockets;
 int                      snsMessages{};
 EResult                  snsSendResult = k_EResultOK;
 // The networking interfaces Steam provides to the client [0] and the game server [1];
@@ -417,18 +417,21 @@ struct Endpoint
     std::map<int, int32>     config; // The settings made on this connection.
     bool                     p2p{};
 };
-// The path of P2P connections (a MOCK_SNS_ROUTE_* value) and the flags they report besides
-// Relayed; MockHostSetSNSRoute changes both.
-int  snsRoute = MOCK_SNS_ROUTE_SDR, snsRouteFlags{};
+// Steam's flags for a connection through internal buffers: a socket pair without network
+// loopback, or a P2P connection to a session of the same process.
+constexpr int PipeFlags = k_nSteamNetworkConnectionInfoFlags_LoopbackBuffers | k_nSteamNetworkConnectionInfoFlags_Fast;
+// The path of P2P connections (a MOCK_SNS_ROUTE_* value) and the flags they report besides the
+// path's own; MockHostSetSNSRoute changes both.
+int  snsRoute = MOCK_SNS_ROUTE_LOCAL_PIPE, snsRouteFlags{};
 void ApplyRoute(SteamNetConnectionInfo_t& info)
 {
-    const bool relayed = snsRoute != MOCK_SNS_ROUTE_DIRECT;
-    info.m_nFlags      = snsRouteFlags | (relayed ? k_nSteamNetworkConnectionInfoFlags_Relayed : 0);
+    const bool relayed = snsRoute == MOCK_SNS_ROUTE_SDR || snsRoute == MOCK_SNS_ROUTE_TURN;
+    info.m_nFlags      = snsRouteFlags | (relayed ? k_nSteamNetworkConnectionInfoFlags_Relayed : 0) | (snsRoute == MOCK_SNS_ROUTE_LOCAL_PIPE ? PipeFlags : 0);
     info.m_idPOPRelay  = snsRoute == MOCK_SNS_ROUTE_SDR ? MockRelayPOP : 0;
     info.m_idPOPRemote = snsRoute == MOCK_SNS_ROUTE_SDR ? MockRemotePOP : 0;
-    // A relayed path does not reveal the peer's address.
+    // The fixture reports an address only for a direct path.
     info.m_addrRemote.Clear();
-    if (!relayed) info.m_addrRemote.SetIPv4(MockDirectPeerIPv4, MockDirectPeerPort);
+    if (snsRoute == MOCK_SNS_ROUTE_DIRECT) info.m_addrRemote.SetIPv4(MockDirectPeerIPv4, MockDirectPeerPort);
 }
 class NetworkingSockets final : public StubNetworkingSockets
 {
@@ -443,6 +446,14 @@ public:
     std::map<uint32, std::map<int, int32>> listenerConfig;
     // The virtual ports of the P2P listen sockets, which are in listeners without an address.
     std::map<uint32, int> p2pPorts;
+    // The P2P listen socket on port, or 0.
+    HSteamListenSocket P2PListener(int port) const
+    {
+        for (const auto& [id, listening] : p2pPorts)
+            if (listening == port) return id;
+        return 0;
+    }
+    uint64 SteamID() const { return this == &serverSockets ? MockGameServerSteamID : MockClientSteamID; }
     // Transport authentication. InitAuthentication starts the first attempt and retries after a
     // failure; MockHostSetSNSAuthentication sets any status, and a session shutdown resets it.
     ESteamNetworkingAvailability authentication = k_ESteamNetworkingAvailability_NeverTried;
@@ -537,38 +548,45 @@ public:
         }
         return 0;
     }
-    // Reaches a P2P listen socket of the game server on port. Steam reports a peer it cannot reach
-    // later, as a state change; so does the fixture.
+    // Reaches a P2P listen socket on port of the session remote names. Like Steam, the fixture
+    // connects to a session of the process through a local pipe and refuses at once when that
+    // session does not listen on port, unless MockHostSetSNSRoute simulates the game server as a
+    // remote peer. A remote peer Steam cannot reach is reported later, as a state change.
     HSteamNetConnection ConnectP2P(const SteamNetworkingIdentity& remote, int port, int options, const SteamNetworkingConfigValue_t* config) override
     {
         forwarded.p2pRemoteSteamID = remote.GetSteamID64();
         forwarded.p2pConnectPort   = port;
         if (options || config) return 0;
+        NetworkingSockets* target = nullptr;
+        if (remote.GetSteamID64() == MockGameServerSteamID && serverInitialized) target = &serverSockets;
+        if (remote.GetSteamID64() == MockClientSteamID && clientInitialized) target = &clientSockets;
+        const HSteamListenSocket listen = target ? target->P2PListener(port) : 0;
+        if (target && !listen && snsRoute == MOCK_SNS_ROUTE_LOCAL_PIPE) return 0;
         const auto a              = ++next;
         auto&      out            = connections[a];
-        out.p2p                   = true;
         out.info.m_identityRemote = remote;
-        ApplyRoute(out.info);
-        Status(a, k_ESteamNetworkingConnectionState_Connecting);
-        const auto listen = std::find_if(serverSockets.p2pPorts.begin(), serverSockets.p2pPorts.end(), [&](const auto& item) { return item.second == port; });
-        if (remote.GetSteamID64() != MockGameServerSteamID || listen == serverSockets.p2pPorts.end())
+        if (!listen)
         {
+            Status(a, k_ESteamNetworkingConnectionState_Connecting);
             out.info.m_eEndReason = k_ESteamNetConnectionEnd_Misc_P2P_Rendezvous;
             std::snprintf(out.info.m_szEndDebug, sizeof(out.info.m_szEndDebug), "No P2P listener");
             Status(a, k_ESteamNetworkingConnectionState_ProblemDetectedLocally);
             return a;
         }
-        const auto b            = ++serverSockets.next;
-        auto&      in           = serverSockets.connections[b];
-        out.peer                = &serverSockets;
+        out.p2p = true;
+        ApplyRoute(out.info);
+        Status(a, k_ESteamNetworkingConnectionState_Connecting);
+        const auto b            = ++target->next;
+        auto&      in           = target->connections[b];
+        out.peer                = target;
         out.remote              = b;
         in.peer                 = this;
         in.remote               = a;
         in.p2p                  = true;
-        in.info.m_hListenSocket = listen->first;
-        in.info.m_identityRemote.SetSteamID64(MockClientSteamID);
+        in.info.m_hListenSocket = listen;
+        in.info.m_identityRemote.SetSteamID64(SteamID());
         ApplyRoute(in.info);
-        serverSockets.Status(b, k_ESteamNetworkingConnectionState_Connecting);
+        target->Status(b, k_ESteamNetworkingConnectionState_Connecting);
         return a;
     }
     EResult AcceptConnection(HSteamNetConnection id) override
@@ -587,6 +605,8 @@ public:
         connections[*a]               = {this, *b};
         connections[*b]               = {this, *a};
         connections[*a].info.m_eState = connections[*b].info.m_eState = k_ESteamNetworkingConnectionState_Connected;
+        // Without network loopback the pair goes through internal buffers.
+        connections[*a].info.m_nFlags = connections[*b].info.m_nFlags = PipeFlags;
         return true;
     }
     bool CloseConnection(HSteamNetConnection id, int reason, const char* debug, bool linger) override
@@ -995,7 +1015,7 @@ extern "C"
         interfaces.utils   = utils != 0;
     }
     // route is a MOCK_SNS_ROUTE_* value, and flags are the k_nSteamNetworkConnectionInfoFlags_* bits to
-    // report besides Relayed. Both apply to the P2P connections that exist and to later ones.
+    // report besides the path's own. Both apply to the P2P connections that exist and to later ones.
     S_API void S_CALLTYPE MockHostSetSNSRoute(int route, int flags)
     {
         snsRoute      = route;
@@ -1006,7 +1026,7 @@ extern "C"
     }
     // Changes the relay network status, which may fill Steam's diagnostics buffer, and reports it on
     // every initialized pipe.
-    S_API void S_CALLTYPE MockHostSetRelayNetwork(int availability, int networkConfig, int anyRelay, int pingInProgress, const char* debug)
+    S_API void S_CALLTYPE MockHostSetSNSRelayNetwork(int availability, int networkConfig, int anyRelay, int pingInProgress, const char* debug)
     {
         relayStatus.m_eAvail                     = ESteamNetworkingAvailability(availability);
         relayStatus.m_eAvailNetworkConfig        = ESteamNetworkingAvailability(networkConfig);

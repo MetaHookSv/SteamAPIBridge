@@ -423,10 +423,10 @@ extern "C"
     typedef struct SteamBridgeSNSConnectionInfo
     {
         uint64_t                         peerSteamID;
-        SteamBridgeSNSListenSocketHandle listenSocket; // The listen socket an incoming connection arrived on, or 0.
-        int32_t                          state;        // ESteamNetworkingConnectionState.
-        int32_t                          endReason;    // ESteamNetConnectionEnd, or the reason the peer closed with.
-        SteamBridgeSNSAddress            peer;
+        SteamBridgeSNSListenSocketHandle listenSocket;              // The listen socket an incoming connection arrived on, or 0.
+        int32_t                          state;                     // ESteamNetworkingConnectionState.
+        int32_t                          endReason;                 // ESteamNetConnectionEnd, or the reason the peer closed with.
+        SteamBridgeSNSAddress            peer;                      // The address Steam reports, which may be zero, as for a pipe or a relay.
         char                             debug[SB_SNS_DEBUG_BYTES]; // NUL-terminated end-of-connection text.
         uint8_t                          reserved[2];
     } SteamBridgeSNSConnectionInfo;
@@ -474,9 +474,15 @@ extern "C"
     // Events are borrowed during synchronous host/server callback dispatch. NULL stops delivery.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetCallback(uint32_t gameServer, SteamBridgeSNSCallback callback, void* user);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCreateListenSocketIP(uint32_t gameServer, const SteamBridgeSNSAddress* address, SteamBridgeSNSListenSocketHandle* listenSocket);
-    // Listens for P2P connections (ConnectP2P) to the session's SteamID on virtualPort, a small
-    // number that is not negative. Steam reaches the session through the relay network (SDR) or, when
-    // it may, directly. A P2P listen socket has no address: SteamBridge_SNSGetListenSocketAddress
+    // The highest P2P virtual port Steam accepts. Steam suggests port 0 for a single listen socket and
+    // small numbers for several.
+    enum
+    {
+        SB_SNS_MAX_VIRTUAL_PORT = 0xffff
+    };
+    // Listens for P2P connections (ConnectP2P) to the session's SteamID on virtualPort, 0 to
+    // SB_SNS_MAX_VIRTUAL_PORT. Steam reaches the session through the relay network (SDR) or, when it
+    // may, directly. A P2P listen socket has no address: SteamBridge_SNSGetListenSocketAddress
     // returns SB_FAILED for it. Incoming connections arrive as for an IP listen socket.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCreateListenSocketP2P(uint32_t gameServer, int32_t virtualPort, SteamBridgeSNSListenSocketHandle* listenSocket);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetListenSocketAddress(SteamBridgeSNSListenSocketHandle listenSocket, SteamBridgeSNSAddress* address);
@@ -488,8 +494,9 @@ extern "C"
     // Outgoing IP connections require gameServer = 0.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSConnectByIPAddress(uint32_t gameServer, const SteamBridgeSNSAddress* address, SteamBridgeSNSConnectionHandle* connection);
     // Connects to the P2P listen socket on virtualPort of the host or game server remoteSteamID.
-    // Outgoing P2P connections require gameServer = 0. A peer Steam cannot find is reported later,
-    // as a connection state change, not by this call.
+    // Outgoing P2P connections require gameServer = 0. Steam connects to a session of this process
+    // through a local pipe, and refuses at once (SB_FAILED) when that session does not listen on
+    // virtualPort. A remote peer Steam cannot reach is reported later, as a connection state change.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSConnectP2P(uint32_t gameServer, uint64_t remoteSteamID, int32_t virtualPort, SteamBridgeSNSConnectionHandle* connection);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSAcceptConnection(SteamBridgeSNSConnectionHandle connection);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCloseConnection(SteamBridgeSNSConnectionHandle connection, int32_t reason, const char* debug, uint32_t linger);
@@ -552,7 +559,8 @@ extern "C"
     enum
     {
         SB_SNS_ROUTE_UNKNOWN = 0,
-        SB_SNS_ROUTE_DIRECT  = 1,
+        // Not relayed, including a local pipe, which has SB_SNS_CONNECTION_FLAG_LOOPBACK_BUFFERS.
+        SB_SNS_ROUTE_DIRECT = 1,
         // Through a relay: Steam's relay network (SDR) or a TURN server.
         SB_SNS_ROUTE_RELAYED = 2
     };
@@ -573,7 +581,7 @@ extern "C"
         uint32_t route;     // SB_SNS_ROUTE_*; SB_SNS_ROUTE_UNKNOWN unless the connection is connected.
         int32_t  flags;     // SB_SNS_CONNECTION_FLAG_* bits as Steam reports them, other bits included.
         // Steam's SteamNetworkingPOPID of the relay data center, or 0 without one: direct, or a TURN
-        // relay. A relayed path never reveals the peer's IP address.
+        // relay.
         uint32_t relayPOP;
         uint32_t remotePOP; // The data center of the peer, or 0 when Steam does not know it.
     } SteamBridgeSNSRouteInfo;
@@ -594,7 +602,7 @@ extern "C"
         // SteamBridge_SNSCreateListenSocketP2P, and SteamBridge_SNSConnectP2P on the client.
         SB_SNS_CAP_P2P = 0x40,
         // The relay network: SteamBridge_SNSInitRelayNetworkAccess, SteamBridge_SNSGetRelayNetworkStatus
-        // and SteamBridge_SNSSetRelayNetworkCallback. Needs the session's networking utilities.
+        // and SteamBridge_SNSSetRelayNetworkCallback. Needs the session's own networking utilities.
         SB_SNS_CAP_SDR = 0x80,
         // The session's half of session tickets: SteamBridge_UserGetAuthSessionTicket and
         // SteamBridge_UserCancelAuthTicket for the client, SteamBridge_ServerBeginAuthSession and

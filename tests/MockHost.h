@@ -84,13 +84,15 @@ struct MockHostForwardedData
 // The SteamIDs of the fixture's client and game server.
 constexpr uint64_t MockClientSteamID     = 76561198000000001;
 constexpr uint64_t MockGameServerSteamID = 90000000000000042;
-// The path MockHostSetSNSRoute gives P2P connections: through an SDR relay (the default), through
-// a TURN relay, or direct.
+// The path MockHostSetSNSRoute gives P2P connections. By default, as in Steam, a connection to a
+// session of the process is a local pipe; the other paths simulate the game server as a remote
+// peer reached through an SDR relay, through a TURN relay, or directly.
 enum
 {
-    MOCK_SNS_ROUTE_SDR    = 0,
-    MOCK_SNS_ROUTE_TURN   = 1,
-    MOCK_SNS_ROUTE_DIRECT = 2
+    MOCK_SNS_ROUTE_LOCAL_PIPE = 0,
+    MOCK_SNS_ROUTE_SDR        = 1,
+    MOCK_SNS_ROUTE_TURN       = 2,
+    MOCK_SNS_ROUTE_DIRECT     = 3
 };
 // The SteamNetworkingPOPIDs of an SDR path, "fra" for the relay and "sea" for the peer, and the
 // peer's address on a direct path (198.51.100.7:27015).

@@ -162,11 +162,11 @@ A host should use them in this order:
    to a weaker authentication. Cancel the ticket when the attempt ends, the connection
    closes or the client falls back to another route.
 2. Server: call `ServerBeginAuthSession` with the SteamID of the connect request. Only
-   Steam's verdict proves that SteamID. A SteamNetworkingSockets connection's `peerSteamID`
-   is the identity the peer presented; `SNSGetConnectionRouteInfo` sets
-   `SB_SNS_CONNECTION_FLAG_UNAUTHENTICATED` when Steam has no certificate for it. Even an
-   authenticated `peerSteamID` does not prove ownership or bans, so comparing it with the
-   request only checks consistency. On
+   Steam's verdict proves that SteamID, its ownership and its bans. On a
+   SteamNetworkingSockets connection, `SNSGetConnectionRouteInfo` tells whether Steam
+   authenticated `peerSteamID`: without `SB_SNS_CONNECTION_FLAG_UNAUTHENTICATED`, Steam holds
+   a certificate for that SteamID, so refuse a connect request that names another SteamID.
+   With the flag set, `peerSteamID` is only what the peer claims and proves nothing. On
    `k_EBeginAuthSessionResultDuplicateRequest`, keep the player who holds the session and
    refuse the new connection: a duplicate only means that the SteamID has a session, and
    ending that session for it would let anyone who knows a player's SteamID disconnect the
@@ -183,15 +183,15 @@ A host should use them in this order:
 
 Call the `SteamBridge_SNS*` functions on the host main thread. The functions that create
 a listen socket, connection or poll group, and the functions that set a callback, take
-`gameServer = 0` for the initialized client session or `1` for the game server. Every other function
-takes a handle (`SteamBridgeSNSConnectionHandle`, `SteamBridgeSNSListenSocketHandle`,
-`SteamBridgeSNSPollGroupHandle`) or a `SteamBridgeSNSLease` and finds the session from
-it. Handles are unique across both sessions and every handle kind, and are never reused.
-Zero is an invalid handle. Each session owns its listen sockets, connections, poll
-groups and callback subscription. `SNSConnectByIPAddress` and `SNSConnectP2P` require the
-client session. Both sessions can create IP and P2P listen sockets and in-process socket
-pairs. Addresses contain 16 IPv6 bytes and a host-order port. Encode IPv4 as
-`::ffff:a.b.c.d`.
+`gameServer = 0` for the initialized client session or `1` for the game server. Every
+other function takes a handle (`SteamBridgeSNSConnectionHandle`,
+`SteamBridgeSNSListenSocketHandle`, `SteamBridgeSNSPollGroupHandle`) or a
+`SteamBridgeSNSLease` and finds the session from it. Handles are unique across both
+sessions and every handle kind, and are never reused. Zero is an invalid handle. Each
+session owns its listen sockets, connections, poll groups and callback subscription.
+`SNSConnectByIPAddress` and `SNSConnectP2P` require the client session. Both sessions can
+create IP and P2P listen sockets and in-process socket pairs. Addresses contain 16 IPv6
+bytes and a host-order port. Encode IPv4 as `::ffff:a.b.c.d`.
 
 Install `SNSSetCallback` before opening a listen socket. The corresponding
 `SteamBridge_HostRunCallbacks` or `SteamBridge_ServerRunCallbacks` delivers a borrowed
@@ -201,25 +201,32 @@ connections without a subscriber are closed. Use `SNSSetConnectionPollGroup` to 
 a group of connections together, or pass group zero to detach a connection. The group
 must belong to the connection's session.
 
-P2P connections address a session by SteamID and a virtual port, a small number that is
-not negative, instead of an IP address. `SNSCreateListenSocketP2P` listens on a virtual
-port of the session's own SteamID, and `SNSConnectP2P` connects the client to a virtual
-port of another SteamID. Steam finds the peer through its relay network (SDR) and uses a
-direct path when it may. A P2P listen socket has no address, so
-`SNSGetListenSocketAddress` returns `SB_FAILED` for it. Accepting, poll groups, messages,
-leases and closing work as for IP connections. A peer Steam cannot reach does not fail
-`SNSConnectP2P`: its connection later changes to ProblemDetectedLocally, for example with
-`k_ESteamNetConnectionEnd_Misc_P2P_Rendezvous`.
+P2P connections address a session by SteamID and a virtual port, 0 to
+`SB_SNS_MAX_VIRTUAL_PORT`, instead of an IP address; Steam suggests port 0 for a single
+listen socket. `SNSCreateListenSocketP2P` listens on a virtual port of the session's own
+SteamID, and `SNSConnectP2P` connects the client to a virtual port of a SteamID. Steam finds
+a remote peer through its relay network (SDR) and uses a direct path when it may; it
+reaches a session of the same process through a local pipe. A P2P listen socket has no
+address, so `SNSGetListenSocketAddress` returns `SB_FAILED` for it. Accepting, poll groups,
+messages, leases and closing work as for IP connections. Steam refuses at once, with
+`SB_FAILED` and no connection, a SteamID of this process that does not listen on the port.
+A remote peer it cannot reach is reported later instead: the connection changes to
+ProblemDetectedLocally, for example with `k_ESteamNetConnectionEnd_Misc_P2P_Rendezvous`. A
+host handles both.
 
 `SNSGetConnectionRouteInfo` reports where a connection's packets go: how the bridge created
 it (`SB_SNS_TRANSPORT_*`; an incoming connection has its listen socket's transport), the
 path (`SB_SNS_ROUTE_*`), Steam's connection flags (`SB_SNS_CONNECTION_FLAG_*`, other bits
 passed through), and the SteamNetworkingPOPIDs of the relay and peer data centers. The path
 is `SB_SNS_ROUTE_UNKNOWN` until the connection is connected, `SB_SNS_ROUTE_RELAYED` through
-SDR or a TURN server and `SB_SNS_ROUTE_DIRECT` otherwise. A TURN relay and a direct path
-have no relay data center. A relayed path never reveals the peer's IP address: the peer
-address of `SNSGetConnectionInfo` stays zero. The path can change while a connection stays
-connected, and Steam reports no event for it, so poll the route.
+SDR or a TURN server and `SB_SNS_ROUTE_DIRECT` otherwise, including a local pipe, which has
+`SB_SNS_CONNECTION_FLAG_LOOPBACK_BUFFERS`. A TURN relay and a direct path have no relay data
+center. The peer address of `SNSGetConnectionInfo` is what Steam reports for that snapshot
+and may be zero, as it usually is for a pipe or a relayed path. A relayed path does not by
+itself keep addresses private: depending on Steam's ICE settings
+(`k_ESteamNetworkingConfig_P2P_Transport_ICE_Enable`), which the bridge does not change, peers
+may share their addresses while they negotiate the path. The path can change while a
+connection stays connected, and Steam reports no event for it, so poll the route.
 
 `SNSSendMessageToConnection` forwards the Steam send flags. On success it returns
 `SB_OK`, the numeric Steam EResult and the assigned message number. On SDK rejection
@@ -282,9 +289,9 @@ Both sessions report IP listen, IPv6, real-time status and transport authenticat
 the client reports IP connect. Fake network simulation is reported while any session has
 the networking utilities. Session tickets are reported for the client when Steam provides
 `ISteamUser`, and always for the game server. Both sessions report P2P, which on the game
-server covers only listening. SDR, the relay network functions, is reported while the
-session has its own networking utilities. A session that is not running, or that Steam gave no SteamNetworkingSockets,
-returns `SB_UNAVAILABLE` with zero capabilities.
+server covers only listening. SDR, which covers the relay network functions, is reported
+while the session has its own networking utilities. A session that is not running, or that
+Steam gave no SteamNetworkingSockets, returns `SB_UNAVAILABLE` with zero capabilities.
 
 `SNSInitAuthentication` asks Steam to acquire the certificates the session needs for
 authenticated, encrypted connections, or retries after a failure; Steam does not retry by
@@ -376,13 +383,16 @@ delivery, lease lifetime, send failures, configuration, global network simulatio
 settings and their read-back with inheritance, diagnostics text, address formatting and
 parsing (IPv4, IPv4-mapped and IPv6 forms, bracketed ports, round trips through formatting,
 malformed text and out-of-range ports), status fields and session restart. P2P coverage
-connects the client to the game server's listen socket by SteamID with invalid arguments,
-the forwarded SteamID and virtual ports, the absent listen socket address, unreachable
-SteamIDs and ports, and closing with the listen socket; route info covers every transport,
-SDR, TURN and direct paths with their data centers and peer address, passed-through flags
-and the unknown path before connecting. The relay network tests cover initialization and its
-maximum age, retry after failure, truncated diagnostics, per-session events and their
-removal, and the status and callback across a restart. It also
+connects the client to the game server's listen socket by SteamID with invalid arguments
+and virtual ports at both ends of the range, the forwarded SteamID and ports, the absent
+listen socket address, the local pipe Steam uses within a process, an unreachable remote
+SteamID, the immediate refusal of an unlistened port of the process, and closing with the
+listen socket. Route info covers every transport, including the socket pair's internal
+buffers, the unknown path before connecting, and the SDR, TURN and direct paths of a
+simulated remote peer with their data centers, peer address and passed-through flags. The
+relay network tests cover initialization and its maximum age, the partial availabilities,
+retry after failure, truncated diagnostics, per-session events and their removal, and the
+status and callback across a restart. It also
 checks capabilities and transport authentication for a client only, a dedicated server and
 both sessions, with SteamNetworkingSockets or the networking utilities missing, through
 authentication failure and retry, and across shutdown and restart. Fixtures never initialize the real Steam client or make network requests.

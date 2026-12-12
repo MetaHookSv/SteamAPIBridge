@@ -177,9 +177,14 @@ struct HostCallback final : CCallbackBase
             const bool gameServer   = (m_nCallbackFlags & k_ECallbackFlagsGameServer) != 0;
             const bool shuttingDown = host.pendingHostShutdown || (gameServer && host.pendingServerShutdown);
             if (shuttingDown) return;
-            if (m_iCallback == SteamRelayNetworkStatus_t::k_iCallback) sns::OnRelayNetworkStatusChanged(gameServer, *static_cast<SteamRelayNetworkStatus_t*>(payload));
+            if (m_iCallback == SteamRelayNetworkStatus_t::k_iCallback)
+            {
+                sns::OnRelayNetworkStatusChanged(gameServer, *static_cast<SteamRelayNetworkStatus_t*>(payload));
+            }
             else
+            {
                 sns::OnConnectionStatusChanged(gameServer, *static_cast<SteamNetConnectionStatusChangedCallback_t*>(payload));
+            }
             return;
         }
         if (m_nCallbackFlags & k_ECallbackFlagsGameServer) RunServer(payload);

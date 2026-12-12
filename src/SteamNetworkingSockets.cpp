@@ -59,6 +59,8 @@ namespace
 {
 constexpr uint32_t ClientRole = 0, ServerRole = 1;
 constexpr uint32_t InvalidHandle = SB_SNS_INVALID_HANDLE;
+// The transport of a handle that is not a connection or listen socket, or of an unknown handle.
+constexpr uint32_t NoTransport = 0;
 
 // Public handle IDs come from one sequence shared by both sessions and every handle kind, and
 // are never reused, not even after a restart. A handle therefore identifies its session, and a
@@ -73,7 +75,7 @@ public:
     // Returns the new public ID, or 0 when native is 0 or the ID could not be recorded.
     // transport is the SB_SNS_TRANSPORT_* of a connection or listen socket, and listener the public
     // listen socket an accepted connection arrived on.
-    uint32_t Add(uint32_t native, uint32_t transport = 0, uint32_t listener = InvalidHandle)
+    uint32_t Add(uint32_t native, uint32_t transport = NoTransport, uint32_t listener = InvalidHandle)
     {
         if (!native || lastHandleID == UINT32_MAX) return InvalidHandle;
         const uint32_t id = ++lastHandleID;
@@ -98,11 +100,11 @@ public:
         auto id = publicIDs.find(native);
         return id == publicIDs.end() ? InvalidHandle : id->second;
     }
-    // The transport the handle was added with, or 0 for an unknown handle.
+    // The transport the handle was added with, or NoTransport for an unknown handle.
     uint32_t Transport(uint32_t id) const
     {
         auto entry = entries.find(id);
-        return entry == entries.end() ? 0 : entry->second.transport;
+        return entry == entries.end() ? NoTransport : entry->second.transport;
     }
     void Remove(uint32_t id)
     {
@@ -193,6 +195,12 @@ ISteamNetworkingUtils* AnyUtils()
 template <class F> SteamBridgeStatus WithConnection(SteamBridgeSNSConnectionHandle connection, F fn) { return WithHandle(&Session::connections, connection, fn); }
 template <class F> SteamBridgeStatus WithListener(SteamBridgeSNSListenSocketHandle listener, F fn) { return WithHandle(&Session::listeners, listener, fn); }
 template <class F> SteamBridgeStatus WithPollGroup(SteamBridgeSNSPollGroupHandle group, F fn) { return WithHandle(&Session::pollGroups, group, fn); }
+// Runs fn on a session that has its own networking utilities; SB_UNAVAILABLE for one without.
+template <class F> SteamBridgeStatus WithUtilsSession(uint32_t gameServer, F fn)
+{
+    return WithSession(gameServer, [&](Session& session) -> SteamBridgeStatus { return session.utils ? fn(session) : SB_UNAVAILABLE; });
+}
+bool IsVirtualPort(int32_t port) { return port >= 0 && port <= SB_SNS_MAX_VIRTUAL_PORT; }
 
 // The SB_SNS_CAP_* bits a running session supports.
 uint64_t CapabilityBits(const Session& session)
@@ -525,7 +533,7 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCreateListenSocketP2P(uint32_t
 {
     if (!listenSocket) return SB_INVALID_ARGUMENT;
     *listenSocket = InvalidHandle;
-    if (virtualPort < 0) return SB_INVALID_ARGUMENT;
+    if (!IsVirtualPort(virtualPort)) return SB_INVALID_ARGUMENT;
     return WithSession(gameServer, [&](Session& session) {
         const HSteamListenSocket native = session.sockets->CreateListenSocketP2P(virtualPort, 0, nullptr);
         *listenSocket                   = session.listeners.Add(native, SB_SNS_TRANSPORT_P2P);
@@ -604,7 +612,7 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSConnectP2P(uint32_t gameServer
 {
     if (!connection) return SB_INVALID_ARGUMENT;
     *connection = InvalidHandle;
-    if (gameServer != ClientRole || virtualPort < 0 || !CSteamID(uint64(remoteSteamID)).IsValid()) return SB_INVALID_ARGUMENT;
+    if (gameServer != ClientRole || !IsVirtualPort(virtualPort) || !CSteamID(uint64(remoteSteamID)).IsValid()) return SB_INVALID_ARGUMENT;
     return WithSession(gameServer, [&](Session& session) {
         SteamNetworkingIdentity remote{};
         remote.SetSteamID64(remoteSteamID);
@@ -884,8 +892,7 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSInitRelayNetworkAccess(uint32_
 {
     if (!status) return SB_INVALID_ARGUMENT;
     *status = {};
-    return WithSession(gameServer, [&](Session& session) -> SteamBridgeStatus {
-        if (!session.utils) return SB_UNAVAILABLE;
+    return WithUtilsSession(gameServer, [&](Session& session) {
         session.utils->InitRelayNetworkAccess();
         return ReadRelayNetworkStatus(session, *status);
     });
@@ -895,16 +902,12 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetRelayNetworkStatus(uint32_t
 {
     if (!status) return SB_INVALID_ARGUMENT;
     *status = {};
-    return WithSession(gameServer, [&](Session& session) -> SteamBridgeStatus {
-        if (!session.utils) return SB_UNAVAILABLE;
-        return ReadRelayNetworkStatus(session, *status);
-    });
+    return WithUtilsSession(gameServer, [&](Session& session) { return ReadRelayNetworkStatus(session, *status); });
 }
 
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetRelayNetworkCallback(uint32_t gameServer, SteamBridgeSNSRelayNetworkCallback callback, void* user)
 {
-    return WithSession(gameServer, [&](Session& session) {
-        if (!session.utils) return SB_UNAVAILABLE;
+    return WithUtilsSession(gameServer, [&](Session& session) {
         session.relayCallback     = callback;
         session.relayCallbackUser = user;
         return SB_OK;
