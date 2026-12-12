@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -17,6 +18,8 @@ using SendResultFn          = void(S_CALLTYPE*)(int);
 using SetInterfacesFn       = void(S_CALLTYPE*)(int, int, int);
 using SetAuthenticationFn   = void(S_CALLTYPE*)(int, int, const char*);
 using ConfigReadFaultFn     = void(S_CALLTYPE*)(int);
+using SetRouteFn            = void(S_CALLTYPE*)(int, int);
+using SetRelayNetworkFn     = void(S_CALLTYPE*)(int, int, int, int, const char*);
 struct Fixture
 {
     StatFn              stat;
@@ -25,10 +28,15 @@ struct Fixture
     SetInterfacesFn     setInterfaces;
     SetAuthenticationFn setAuthentication;
     ConfigReadFaultFn   configReadFault;
+    SetRouteFn          setRoute;
+    SetRelayNetworkFn   setRelayNetwork;
 };
-constexpr uint64_t ServerCapabilities = SB_SNS_CAP_IP_LISTEN | SB_SNS_CAP_IPV6 | SB_SNS_CAP_REAL_TIME_STATUS | SB_SNS_CAP_TRANSPORT_AUTHENTICATION | SB_SNS_CAP_FAKE_NETWORK | SB_SNS_CAP_SESSION_TICKET;
+constexpr uint64_t ServerCapabilities = SB_SNS_CAP_IP_LISTEN | SB_SNS_CAP_IPV6 | SB_SNS_CAP_REAL_TIME_STATUS | SB_SNS_CAP_TRANSPORT_AUTHENTICATION | SB_SNS_CAP_FAKE_NETWORK |
+    SB_SNS_CAP_P2P | SB_SNS_CAP_SDR | SB_SNS_CAP_SESSION_TICKET;
 constexpr uint64_t ClientCapabilities = ServerCapabilities | SB_SNS_CAP_IP_CONNECT;
-constexpr uint32_t UnknownRole        = 2;
+// Clears the relay network bit, for a session without its own networking utilities.
+constexpr uint64_t NoSDR       = ~uint64_t(SB_SNS_CAP_SDR);
+constexpr uint32_t UnknownRole = 2;
 // Arguments of MockHostSetSNSInterfaces.
 constexpr int Missing = 0, Present = 1;
 // The ways Steam can fail a configuration read; each one is a runtime failure.
@@ -43,6 +51,19 @@ void STEAMBRIDGE_CALL Record(void* user, const SteamBridgeSNSEvent* event)
     auto& events = *static_cast<Events*>(user);
     events.last  = *event;
     ++events.count;
+}
+// Steam's flags for a connection through internal buffers.
+constexpr int32_t                 PipeFlags = SB_SNS_CONNECTION_FLAG_LOOPBACK_BUFFERS | SB_SNS_CONNECTION_FLAG_FAST;
+constexpr SteamBridgeSNSRouteInfo IPRoute{SB_SNS_TRANSPORT_IP, SB_SNS_ROUTE_DIRECT, 0, 0, 0};
+constexpr SteamBridgeSNSRouteInfo SocketPairRoute{SB_SNS_TRANSPORT_SOCKET_PAIR, SB_SNS_ROUTE_DIRECT, PipeFlags, 0, 0};
+// Reads a connection's route into an output full of garbage, which must be overwritten.
+void CheckRoute(SteamBridgeSNSConnectionHandle connection, const SteamBridgeSNSRouteInfo& expected)
+{
+    SteamBridgeSNSRouteInfo info;
+    std::memset(&info, 'x', sizeof(info));
+    assert(SB_OK == SteamBridge_SNSGetConnectionRouteInfo(connection, &info));
+    assert(expected.transport == info.transport && expected.route == info.route && expected.flags == info.flags);
+    assert(expected.relayPOP == info.relayPOP && expected.remotePOP == info.remotePOP);
 }
 void CheckAddress(const SteamBridgeSNSAddress& expected, const SteamBridgeSNSAddress& actual)
 {
@@ -399,6 +420,9 @@ void CheckQueries(const Fixture& f, const Scenario& s, const SteamBridgeSNSAddre
     assert(UINT64_C(76561198000000001) == info.peerSteamID && info.peerSteamID == s.server.last.info.peerSteamID);
     assert(s.listen == info.listenSocket && k_ESteamNetworkingConnectionState_Connected == info.state && 0 == info.endReason);
     CheckAddress(ip, info.peer);
+    // An accepted connection has its listen socket's transport.
+    CheckRoute(s.out, IPRoute);
+    CheckRoute(s.in, IPRoute);
 
     SteamBridgeSNSRealTimeStatus status{};
     assert(SB_OK == SteamBridge_SNSGetConnectionRealTimeStatus(s.out, &status));
@@ -453,6 +477,8 @@ void ShutdownSessions(const Fixture& f, Scenario& s, bool closedListener)
 
     SteamBridgeSNSConnectionInfo info{};
     assert(SB_OK == SteamBridge_SNSGetConnectionInfo(first, &info));
+    // Steam's flags for the pair's internal buffers pass through.
+    CheckRoute(first, SocketPairRoute);
     // The server's handles ended with its session.
     assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionInfo(s.in, &info));
     CheckConnectionConfigValue(s.in, SB_SNS_CONFIG_SEND_RATE_MIN, SB_INVALID_ARGUMENT, 0, 0);
@@ -521,6 +547,31 @@ void CheckGetAuthenticationStatus(uint32_t role, SteamBridgeStatus expectedResul
 {
     CheckAuthenticationCall(SteamBridge_SNSGetAuthenticationStatus, role, expectedResult, expectedAvailability, expectedDebug);
 }
+// The relay network counterparts of the two functions above.
+using RelayNetworkFn = SteamBridgeStatus(STEAMBRIDGE_CALL*)(uint32_t, SteamBridgeSNSRelayNetworkStatus*);
+void CheckRelayNetworkCall(RelayNetworkFn call, uint32_t role, SteamBridgeStatus expectedResult, int32_t expectedAvailability, const std::string& expectedDebug)
+{
+    SteamBridgeSNSRelayNetworkStatus status;
+    std::memset(&status, 'x', sizeof(status));
+    assert(expectedResult == call(role, &status));
+    assert(0 == status.debug[sizeof(status.debug) - 1]);
+    assert(expectedAvailability == status.availability && expectedDebug == status.debug);
+}
+void CheckInitRelayNetwork(uint32_t role, SteamBridgeStatus expectedResult, int32_t expectedAvailability, const std::string& expectedDebug)
+{
+    CheckRelayNetworkCall(SteamBridge_SNSInitRelayNetworkAccess, role, expectedResult, expectedAvailability, expectedDebug);
+}
+void CheckGetRelayNetworkStatus(uint32_t role, SteamBridgeStatus expectedResult, int32_t expectedAvailability, const std::string& expectedDebug)
+{
+    CheckRelayNetworkCall(SteamBridge_SNSGetRelayNetworkStatus, role, expectedResult, expectedAvailability, expectedDebug);
+}
+// The relay network functions of a session that is not running or has no networking utilities.
+void CheckRelayNetworkUnavailable(uint32_t role)
+{
+    CheckInitRelayNetwork(role, SB_UNAVAILABLE, 0, "");
+    CheckGetRelayNetworkStatus(role, SB_UNAVAILABLE, 0, "");
+    assert(SB_UNAVAILABLE == SteamBridge_SNSSetRelayNetworkCallback(role, nullptr, nullptr));
+}
 void StartClient(const char* runtime) { assert(SB_OK == SteamBridge_HostInit(runtime, 1)); }
 void StartDedicated(const char* runtime) { assert(SB_OK == SteamBridge_HostInit(runtime, 0)); }
 void StartServer() { assert(SB_OK == SteamBridge_ServerInit(0, 27015, 27016, SB_SERVER_MODE_SECURE, "1")); }
@@ -534,10 +585,15 @@ void CheckBadArguments()
         assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetCapabilities(role, nullptr));
         assert(SB_INVALID_ARGUMENT == SteamBridge_SNSInitAuthentication(role, nullptr));
         assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetAuthenticationStatus(role, nullptr));
+        assert(SB_INVALID_ARGUMENT == SteamBridge_SNSInitRelayNetworkAccess(role, nullptr));
+        assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetRelayNetworkStatus(role, nullptr));
     }
     CheckCapabilities(UnknownRole, SB_INVALID_ARGUMENT, 0);
     CheckInitAuthentication(UnknownRole, SB_INVALID_ARGUMENT, 0, "");
     CheckGetAuthenticationStatus(UnknownRole, SB_INVALID_ARGUMENT, 0, "");
+    CheckInitRelayNetwork(UnknownRole, SB_INVALID_ARGUMENT, 0, "");
+    CheckGetRelayNetworkStatus(UnknownRole, SB_INVALID_ARGUMENT, 0, "");
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSetRelayNetworkCallback(UnknownRole, nullptr, nullptr));
 }
 // Without a running session every call is SB_UNAVAILABLE and reports zero.
 void CheckRoleUnavailable(uint32_t role)
@@ -545,6 +601,7 @@ void CheckRoleUnavailable(uint32_t role)
     CheckCapabilities(role, SB_UNAVAILABLE, 0);
     CheckInitAuthentication(role, SB_UNAVAILABLE, 0, "");
     CheckGetAuthenticationStatus(role, SB_UNAVAILABLE, 0, "");
+    CheckRelayNetworkUnavailable(role);
 }
 void CheckNoSessions()
 {
@@ -643,27 +700,30 @@ void CheckMissingSockets(const Fixture& f, const char* runtime, uint32_t role)
     SteamBridge_HostShutdown();
     f.setInterfaces(role, Present, Present);
 }
-// Fake network simulation is reported exactly while some session has the networking utilities.
+// Fake network simulation is reported exactly while some session has the networking utilities,
+// and the relay network while the session itself has them.
 void CheckFakeNetworkFollowsUtilities(const Fixture& f, const char* runtime)
 {
     constexpr uint64_t NoFakeNetwork = ~uint64_t(SB_SNS_CAP_FAKE_NETWORK);
     // The client has none: they come and go with the game server's.
     f.setInterfaces(Client, Present, Missing);
     StartClient(runtime);
-    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoFakeNetwork);
+    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoFakeNetwork & NoSDR);
+    CheckRelayNetworkUnavailable(Client);
     // Reading settings needs the networking utilities too.
     SteamBridgeSNSConnectionHandle first{}, second{};
     assert(SB_OK == SteamBridge_SNSCreateSocketPair(Client, &first, &second));
     CheckConnectionConfigValue(first, SB_SNS_CONFIG_SEND_RATE_MIN, SB_UNAVAILABLE, 0, 0);
     CheckGlobalInt32(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, SB_UNAVAILABLE, 0);
+    // The relay network needs the session's own utilities, so the client never reports it.
     StartServer();
-    CheckCapabilities(Client, SB_OK, ClientCapabilities);
+    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoSDR);
     assert(SB_OK == SteamBridge_SNSSetGlobalConfigValueInt32(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, 1));
     SteamBridge_ServerShutdown();
-    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoFakeNetwork);
+    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoFakeNetwork & NoSDR);
     assert(SB_UNAVAILABLE == SteamBridge_SNSSetGlobalConfigValueInt32(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, 1));
     StartServer();
-    CheckCapabilities(Client, SB_OK, ClientCapabilities);
+    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoSDR);
     SteamBridge_HostShutdown();
     f.setInterfaces(Client, Present, Present);
 
@@ -671,11 +731,11 @@ void CheckFakeNetworkFollowsUtilities(const Fixture& f, const char* runtime)
     f.setInterfaces(Server, Present, Missing);
     StartClient(runtime);
     StartServer();
-    CheckCapabilities(Server, SB_OK, ServerCapabilities);
+    CheckCapabilities(Server, SB_OK, ServerCapabilities & NoSDR);
     SteamBridge_HostShutdown();
     StartDedicated(runtime);
     StartServer();
-    CheckCapabilities(Server, SB_OK, ServerCapabilities & NoFakeNetwork);
+    CheckCapabilities(Server, SB_OK, ServerCapabilities & NoFakeNetwork & NoSDR);
     SteamBridge_HostShutdown();
     f.setInterfaces(Server, Present, Present);
 }
@@ -688,6 +748,231 @@ void RunCapabilities(const Fixture& f, const char* runtime)
     CheckMissingSockets(f, runtime, Server);
     CheckFakeNetworkFollowsUtilities(f, runtime);
     assert(0 == f.stat(MOCK_HOST_CALLBACKS) && 0 == f.stat(MOCK_SNS_HANDLES));
+}
+constexpr int32_t P2PPort = 7;
+// A valid SteamID outside the process, which listens nowhere.
+constexpr uint64_t UnknownPeer = MockClientSteamID + 1;
+// The route of a P2P connection to a session of the process, before it is connected and once it is.
+constexpr SteamBridgeSNSRouteInfo PendingPipe{SB_SNS_TRANSPORT_P2P, SB_SNS_ROUTE_UNKNOWN, PipeFlags, 0, 0};
+constexpr SteamBridgeSNSRouteInfo LocalPipe{SB_SNS_TRANSPORT_P2P, SB_SNS_ROUTE_DIRECT, PipeFlags, 0, 0};
+// The same for the game server simulated as a remote peer behind an SDR relay.
+constexpr SteamBridgeSNSRouteInfo PendingSDR{SB_SNS_TRANSPORT_P2P, SB_SNS_ROUTE_UNKNOWN, SB_SNS_CONNECTION_FLAG_RELAYED, MockRelayPOP, MockRemotePOP};
+constexpr SteamBridgeSNSRouteInfo ThroughSDR{SB_SNS_TRANSPORT_P2P, SB_SNS_ROUTE_RELAYED, SB_SNS_CONNECTION_FLAG_RELAYED, MockRelayPOP, MockRemotePOP};
+// Starts both sessions with their connection callbacks.
+void StartSessions(const char* runtime, Scenario& s)
+{
+    StartClient(runtime);
+    StartServer();
+    assert(SB_OK == SteamBridge_SNSSetCallback(Client, Record, &s.client));
+    assert(SB_OK == SteamBridge_SNSSetCallback(Server, Record, &s.server));
+}
+// Bad arguments of the P2P functions, and the virtual ports at the ends of Steam's range.
+void CheckP2PArguments(const Fixture& f)
+{
+    SteamBridgeSNSListenSocketHandle listen = 1;
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSCreateListenSocketP2P(Server, -1, &listen) && SB_SNS_INVALID_HANDLE == listen);
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSCreateListenSocketP2P(Server, SB_SNS_MAX_VIRTUAL_PORT + 1, &listen));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSCreateListenSocketP2P(Server, P2PPort, nullptr));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSCreateListenSocketP2P(UnknownRole, P2PPort, &listen));
+    assert(SB_OK == SteamBridge_SNSCreateListenSocketP2P(Server, SB_SNS_MAX_VIRTUAL_PORT, &listen));
+    assert(SB_SNS_MAX_VIRTUAL_PORT == f.forwarded()->p2pListenPort);
+    assert(SB_OK == SteamBridge_SNSCloseListenSocket(listen));
+
+    // Only the client connects out, to a valid SteamID.
+    SteamBridgeSNSConnectionHandle connection = 1;
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSConnectP2P(Server, MockGameServerSteamID, P2PPort, &connection) && SB_SNS_INVALID_HANDLE == connection);
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSConnectP2P(Client, 0, P2PPort, &connection));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSConnectP2P(Client, MockGameServerSteamID, -1, &connection));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSConnectP2P(Client, MockGameServerSteamID, SB_SNS_MAX_VIRTUAL_PORT + 1, &connection));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSConnectP2P(Client, MockGameServerSteamID, P2PPort, nullptr));
+}
+// The client connects to the game server's P2P listen socket by SteamID, and the game server
+// accepts. pending is the route of both ends until they are connected. The connection uses the
+// events, poll groups and leases of an IP connection.
+void ConnectP2P(const Fixture& f, Scenario& s, const SteamBridgeSNSRouteInfo& pending)
+{
+    assert(SB_OK == SteamBridge_SNSCreateListenSocketP2P(Server, P2PPort, &s.listen));
+    assert(P2PPort == f.forwarded()->p2pListenPort);
+    SteamBridgeSNSAddress local{};
+    assert(SB_FAILED == SteamBridge_SNSGetListenSocketAddress(s.listen, &local));
+    assert(SB_OK == SteamBridge_SNSConnectP2P(Client, MockGameServerSteamID, P2PPort, &s.out));
+    assert(MockGameServerSteamID == f.forwarded()->p2pRemoteSteamID && P2PPort == f.forwarded()->p2pConnectPort);
+    // Until the connection is connected its path is unknown, whatever the flags say.
+    CheckRoute(s.out, pending);
+
+    SteamBridge_HostRunCallbacks();
+    assert(1 == s.client.count && s.out == s.client.last.connection && MockGameServerSteamID == s.client.last.info.peerSteamID);
+    SteamBridge_ServerRunCallbacks();
+    const auto& arrival = s.server.last;
+    assert(1 == s.server.count && s.listen == arrival.info.listenSocket && MockClientSteamID == arrival.info.peerSteamID);
+    assert(k_ESteamNetworkingConnectionState_Connecting == arrival.info.state);
+    s.in = arrival.connection;
+    // An accepted connection has its listen socket's transport.
+    CheckRoute(s.in, pending);
+    assert(SB_OK == SteamBridge_SNSAcceptConnection(s.in));
+    assert(SB_OK == SteamBridge_SNSCreatePollGroup(Server, &s.group));
+    assert(SB_OK == SteamBridge_SNSSetConnectionPollGroup(s.in, s.group));
+    assert(SB_OK == SteamBridge_SNSSetConnectionUserData(s.out, UserData));
+    assert(SB_OK == SteamBridge_SNSSetConnectionUserData(s.in, UserData));
+    SteamBridge_HostRunCallbacks();
+    SteamBridge_ServerRunCallbacks();
+    assert(k_ESteamNetworkingConnectionState_Connected == s.client.last.info.state && k_ESteamNetworkingConnectionState_Connected == s.server.last.info.state);
+}
+void CheckPeerAddress(SteamBridgeSNSConnectionHandle connection, const SteamBridgeSNSAddress& expected)
+{
+    SteamBridgeSNSConnectionInfo info{};
+    assert(SB_OK == SteamBridge_SNSGetConnectionInfo(connection, &info));
+    CheckAddress(expected, info.peer);
+}
+// Steam reports a remote peer it cannot reach as a state change, and refuses at once a session of
+// the process that does not listen on the port.
+void CheckUnreachablePeers(const Fixture& f, Scenario& s)
+{
+    const auto                     events = s.client.count;
+    SteamBridgeSNSConnectionHandle connection{};
+    assert(SB_OK == SteamBridge_SNSConnectP2P(Client, UnknownPeer, SB_SNS_MAX_VIRTUAL_PORT, &connection));
+    assert(SB_SNS_MAX_VIRTUAL_PORT == f.forwarded()->p2pConnectPort);
+    SteamBridge_HostRunCallbacks();
+    assert(events + 2 == s.client.count && connection == s.client.last.connection);
+    assert(k_ESteamNetworkingConnectionState_ProblemDetectedLocally == s.client.last.info.state);
+    assert(k_ESteamNetConnectionEnd_Misc_P2P_Rendezvous == s.client.last.info.endReason);
+    CheckRoute(connection, {SB_SNS_TRANSPORT_P2P, SB_SNS_ROUTE_UNKNOWN, 0, 0, 0});
+    assert(SB_OK == SteamBridge_SNSCloseConnection(connection, 0, nullptr, 0));
+
+    const auto                     handles = f.stat(MOCK_SNS_HANDLES);
+    SteamBridgeSNSConnectionHandle refused = 1;
+    assert(SB_FAILED == SteamBridge_SNSConnectP2P(Client, MockGameServerSteamID, P2PPort + 1, &refused) && SB_SNS_INVALID_HANDLE == refused);
+    SteamBridge_HostRunCallbacks();
+    assert(events + 2 == s.client.count && handles == f.stat(MOCK_SNS_HANDLES));
+}
+// As in Steam, the client reaches the game server of its own process through a local pipe. The
+// connection closes with its listen socket.
+void RunLocalP2P(const Fixture& f, const char* runtime)
+{
+    Scenario s;
+    StartSessions(runtime, s);
+    CheckP2PArguments(f);
+    ConnectP2P(f, s, PendingPipe);
+    CheckRoute(s.out, LocalPipe);
+    CheckRoute(s.in, LocalPipe);
+    CheckPeerAddress(s.in, {});
+
+    // A handle of another kind is unknown, and the output is cleared.
+    SteamBridgeSNSRouteInfo route;
+    std::memset(&route, 'x', sizeof(route));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionRouteInfo(s.listen, &route));
+    assert(0 == route.transport && 0 == route.route && 0 == route.flags && 0 == route.relayPOP && 0 == route.remotePOP);
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionRouteInfo(s.out, nullptr));
+
+    Exchange(f, s.out, s.in, s.group, s.clientLease, s.serverLease);
+    CheckUnreachablePeers(f, s);
+    CloseListener(s);
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionRouteInfo(s.in, &route));
+    SteamBridge_HostShutdown();
+    assert(0 == f.stat(MOCK_SNS_HANDLES) && 0 == f.stat(MOCK_SNS_MESSAGES) && 0 == f.stat(MOCK_HOST_CALLBACKS) && 0 == f.stat(MOCK_HOST_QUEUED));
+}
+// The fixture simulates the game server as a remote peer. The route follows the path Steam reports
+// for a connected connection, also when the path changes.
+void RunRemoteP2P(const Fixture& f, const char* runtime)
+{
+    Scenario s;
+    f.setRoute(MOCK_SNS_ROUTE_SDR, 0);
+    StartSessions(runtime, s);
+    ConnectP2P(f, s, PendingSDR);
+    CheckRoute(s.out, ThroughSDR);
+    CheckRoute(s.in, ThroughSDR);
+    CheckPeerAddress(s.in, {});
+    f.setRoute(MOCK_SNS_ROUTE_DIRECT, 0);
+    CheckRoute(s.out, {SB_SNS_TRANSPORT_P2P, SB_SNS_ROUTE_DIRECT, 0, 0, 0});
+    CheckPeerAddress(s.out, {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 198, 51, 100, 7}, MockDirectPeerPort});
+    // A TURN relay has no SDR data center.
+    f.setRoute(MOCK_SNS_ROUTE_TURN, 0);
+    CheckRoute(s.out, {SB_SNS_TRANSPORT_P2P, SB_SNS_ROUTE_RELAYED, SB_SNS_CONNECTION_FLAG_RELAYED, 0, 0});
+    // Steam's other flags pass through, such as a peer without a certificate.
+    f.setRoute(MOCK_SNS_ROUTE_SDR, SB_SNS_CONNECTION_FLAG_UNAUTHENTICATED);
+    CheckRoute(s.in, {SB_SNS_TRANSPORT_P2P, SB_SNS_ROUTE_RELAYED, SB_SNS_CONNECTION_FLAG_RELAYED | SB_SNS_CONNECTION_FLAG_UNAUTHENTICATED, MockRelayPOP, MockRemotePOP});
+    f.setRoute(MOCK_SNS_ROUTE_LOCAL_PIPE, 0);
+    SteamBridge_HostShutdown();
+    assert(0 == f.stat(MOCK_SNS_HANDLES) && 0 == f.stat(MOCK_SNS_MESSAGES) && 0 == f.stat(MOCK_HOST_CALLBACKS) && 0 == f.stat(MOCK_HOST_QUEUED));
+}
+
+struct RelayEvents
+{
+    SteamBridgeSNSRelayNetworkEvent last{};
+    unsigned                        count{};
+};
+void STEAMBRIDGE_CALL RecordRelay(void* user, const SteamBridgeSNSRelayNetworkEvent* event)
+{
+    auto& events = *static_cast<RelayEvents*>(user);
+    events.last  = *event;
+    ++events.count;
+}
+void CheckRelayEvent(const RelayEvents& events, unsigned expectedCount, uint32_t expectedRole, int32_t expectedAvailability, const std::string& expectedDebug)
+{
+    assert(expectedCount == events.count && expectedRole == events.last.gameServer);
+    assert(expectedAvailability == events.last.status.availability && expectedDebug == events.last.status.debug);
+}
+// The maximum age of ping data that Steam's InitRelayNetworkAccess asks for.
+constexpr float RelayAccessMaxAge = 1e10f;
+// Steam keeps one relay network status for the process and reports its changes to each session's
+// callback during that session's dispatch.
+void RunRelayNetwork(const Fixture& f, const char* runtime)
+{
+    StartClient(runtime);
+    StartServer();
+    RelayEvents client, server;
+    assert(SB_OK == SteamBridge_SNSSetRelayNetworkCallback(Client, RecordRelay, &client));
+    assert(SB_OK == SteamBridge_SNSSetRelayNetworkCallback(Server, RecordRelay, &server));
+    CheckGetRelayNetworkStatus(Client, SB_OK, SB_SNS_AVAILABILITY_NEVER_TRIED, "");
+
+    // Init starts acquiring access, as Steam's InitRelayNetworkAccess does.
+    const int inits = f.forwarded()->relayInits;
+    CheckInitRelayNetwork(Client, SB_OK, SB_SNS_AVAILABILITY_ATTEMPTING, "");
+    assert(inits + 1 == f.forwarded()->relayInits && RelayAccessMaxAge == f.forwarded()->relayMaxAge);
+    SteamBridgeSNSRelayNetworkStatus status{};
+    assert(SB_OK == SteamBridge_SNSGetRelayNetworkStatus(Server, &status));
+    assert(SB_SNS_AVAILABILITY_ATTEMPTING == status.networkConfig && SB_SNS_AVAILABILITY_ATTEMPTING == status.anyRelay && 1 == status.pingMeasurementInProgress);
+    SteamBridge_HostRunCallbacks();
+    CheckRelayEvent(client, 1, Client, SB_SNS_AVAILABILITY_ATTEMPTING, "");
+    assert(0 == server.count);
+    SteamBridge_ServerRunCallbacks();
+    CheckRelayEvent(server, 1, Server, SB_SNS_AVAILABILITY_ATTEMPTING, "");
+
+    f.setRelayNetwork(SB_SNS_AVAILABILITY_CURRENT, SB_SNS_AVAILABILITY_CURRENT, SB_SNS_AVAILABILITY_CURRENT, 0, "Ready");
+    SteamBridge_HostRunCallbacks();
+    SteamBridge_ServerRunCallbacks();
+    CheckRelayEvent(client, 2, Client, SB_SNS_AVAILABILITY_CURRENT, "Ready");
+    CheckRelayEvent(server, 2, Server, SB_SNS_AVAILABILITY_CURRENT, "Ready");
+    CheckGetRelayNetworkStatus(Server, SB_OK, SB_SNS_AVAILABILITY_CURRENT, "Ready");
+
+    // A failure is SB_FAILED with Steam's diagnostics, truncated to the buffer, and Init retries.
+    const std::string full(SB_SNS_RELAY_DEBUG_BYTES, 'r');
+    const std::string truncated = full.substr(0, SB_SNS_RELAY_DEBUG_BYTES - 1);
+    f.setRelayNetwork(SB_SNS_AVAILABILITY_FAILED, SB_SNS_AVAILABILITY_CURRENT, SB_SNS_AVAILABILITY_FAILED, 0, full.c_str());
+    CheckGetRelayNetworkStatus(Client, SB_FAILED, SB_SNS_AVAILABILITY_FAILED, truncated);
+    // The partial availabilities are copied separately: the network configuration is current, but no relay answers.
+    SteamBridgeSNSRelayNetworkStatus failed{};
+    assert(SB_FAILED == SteamBridge_SNSGetRelayNetworkStatus(Server, &failed));
+    assert(SB_SNS_AVAILABILITY_CURRENT == failed.networkConfig && SB_SNS_AVAILABILITY_FAILED == failed.anyRelay);
+    CheckInitRelayNetwork(Client, SB_FAILED, SB_SNS_AVAILABILITY_RETRYING, truncated);
+    // Without a callback a session receives nothing; the other session still does.
+    assert(SB_OK == SteamBridge_SNSSetRelayNetworkCallback(Client, nullptr, nullptr));
+    SteamBridge_HostRunCallbacks();
+    SteamBridge_ServerRunCallbacks();
+    assert(2 == client.count);
+    CheckRelayEvent(server, 4, Server, SB_SNS_AVAILABILITY_RETRYING, truncated);
+    assert(SB_SNS_AVAILABILITY_CURRENT == server.last.status.networkConfig && SB_SNS_AVAILABILITY_FAILED == server.last.status.anyRelay);
+
+    // A restarted session starts without a callback, from Steam's initial status.
+    assert(SB_OK == SteamBridge_SNSSetRelayNetworkCallback(Client, RecordRelay, &client));
+    SteamBridge_HostShutdown();
+    StartClient(runtime);
+    CheckGetRelayNetworkStatus(Client, SB_OK, SB_SNS_AVAILABILITY_NEVER_TRIED, "");
+    CheckInitRelayNetwork(Client, SB_OK, SB_SNS_AVAILABILITY_ATTEMPTING, "");
+    SteamBridge_HostRunCallbacks();
+    assert(2 == client.count);
+    SteamBridge_HostShutdown();
+    assert(0 == f.stat(MOCK_HOST_QUEUED) && 0 == f.stat(MOCK_HOST_CALLBACKS));
 }
 void Run(const Fixture& f, const char* runtime, const SteamBridgeSNSAddress& ip, const char* ipText, const char* hostText, bool closeListener)
 {
@@ -713,10 +998,14 @@ int main(int argc, char** argv)
     assert(module);
     Fixture f{platform::Resolve<StatFn>(module, "MockHostStat"), platform::Resolve<ForwardedFn>(module, "MockHostForwarded"),
               platform::Resolve<SendResultFn>(module, "MockHostSetSNSSendResult"), platform::Resolve<SetInterfacesFn>(module, "MockHostSetSNSInterfaces"),
-              platform::Resolve<SetAuthenticationFn>(module, "MockHostSetSNSAuthentication"), platform::Resolve<ConfigReadFaultFn>(module, "MockHostSetSNSConfigReadFault")};
-    assert(f.stat && f.forwarded && f.sendResult && f.setInterfaces && f.setAuthentication && f.configReadFault);
+              platform::Resolve<SetAuthenticationFn>(module, "MockHostSetSNSAuthentication"), platform::Resolve<ConfigReadFaultFn>(module, "MockHostSetSNSConfigReadFault"),
+              platform::Resolve<SetRouteFn>(module, "MockHostSetSNSRoute"), platform::Resolve<SetRelayNetworkFn>(module, "MockHostSetSNSRelayNetwork")};
+    assert(f.stat && f.forwarded && f.sendResult && f.setInterfaces && f.setAuthentication && f.configReadFault && f.setRoute && f.setRelayNetwork);
     CheckAddressParsing();
     RunCapabilities(f, argv[1]);
+    RunLocalP2P(f, argv[1]);
+    RunRemoteP2P(f, argv[1]);
+    RunRelayNetwork(f, argv[1]);
     SteamBridgeSNSAddress ipv4{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1}, 27015};
     SteamBridgeSNSAddress ipv6{{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 27016};
     Run(f, argv[1], ipv4, "192.0.2.1:27015", "192.0.2.1", false);
