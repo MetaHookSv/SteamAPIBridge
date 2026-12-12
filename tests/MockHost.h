@@ -74,7 +74,30 @@ struct MockHostForwardedData
     char     breakpadTime[16];
     bool     breakpadFullMemoryDumps;
     uint32_t breakpadAppID;
+    // P2P listen and connect arguments, and the relay network initializations with their maximum age.
+    int      p2pListenPort;
+    int      p2pConnectPort;
+    uint64_t p2pRemoteSteamID;
+    int      relayInits;
+    float    relayMaxAge;
 };
+// The SteamIDs of the fixture's client and game server.
+constexpr uint64_t MockClientSteamID     = 76561198000000001;
+constexpr uint64_t MockGameServerSteamID = 90000000000000042;
+// The path MockHostSetSNSRoute gives P2P connections: through an SDR relay (the default), through
+// a TURN relay, or direct.
+enum
+{
+    MOCK_SNS_ROUTE_SDR    = 0,
+    MOCK_SNS_ROUTE_TURN   = 1,
+    MOCK_SNS_ROUTE_DIRECT = 2
+};
+// The SteamNetworkingPOPIDs of an SDR path, "fra" for the relay and "sea" for the peer, and the
+// peer's address on a direct path (198.51.100.7:27015).
+constexpr uint32_t MockRelayPOP       = 0x667261;
+constexpr uint32_t MockRemotePOP      = 0x736561;
+constexpr uint32_t MockDirectPeerIPv4 = 0xc6336407;
+constexpr uint16_t MockDirectPeerPort = 27015;
 // Answers MockHostServerListAnswer, MockHostPingAnswer and MockHostPlayersAnswer queue for the next
 // client dispatch, as Steam answers ISteamMatchmakingServers requests in SteamAPI_RunCallbacks.
 enum

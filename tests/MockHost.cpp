@@ -415,7 +415,21 @@ struct Endpoint
     int64                    userData{-1}, nextNumber{};
     std::string              name;
     std::map<int, int32>     config; // The settings made on this connection.
+    bool                     p2p{};
 };
+// The path of P2P connections (a MOCK_SNS_ROUTE_* value) and the flags they report besides
+// Relayed; MockHostSetSNSRoute changes both.
+int  snsRoute = MOCK_SNS_ROUTE_SDR, snsRouteFlags{};
+void ApplyRoute(SteamNetConnectionInfo_t& info)
+{
+    const bool relayed = snsRoute != MOCK_SNS_ROUTE_DIRECT;
+    info.m_nFlags      = snsRouteFlags | (relayed ? k_nSteamNetworkConnectionInfoFlags_Relayed : 0);
+    info.m_idPOPRelay  = snsRoute == MOCK_SNS_ROUTE_SDR ? MockRelayPOP : 0;
+    info.m_idPOPRemote = snsRoute == MOCK_SNS_ROUTE_SDR ? MockRemotePOP : 0;
+    // A relayed path does not reveal the peer's address.
+    info.m_addrRemote.Clear();
+    if (!relayed) info.m_addrRemote.SetIPv4(MockDirectPeerIPv4, MockDirectPeerPort);
+}
 class NetworkingSockets final : public StubNetworkingSockets
 {
 public:
@@ -427,6 +441,8 @@ public:
     std::deque<FakeMessage*>                messages;
     // The settings made on each listen socket; its incoming connections inherit them.
     std::map<uint32, std::map<int, int32>> listenerConfig;
+    // The virtual ports of the P2P listen sockets, which are in listeners without an address.
+    std::map<uint32, int> p2pPorts;
     // Transport authentication. InitAuthentication starts the first attempt and retries after a
     // failure; MockHostSetSNSAuthentication sets any status, and a session shutdown resets it.
     ESteamNetworkingAvailability authentication = k_ESteamNetworkingAvailability_NeverTried;
@@ -461,9 +477,17 @@ public:
         listeners[++next] = addr;
         return next;
     }
+    HSteamListenSocket CreateListenSocketP2P(int port, int options, const SteamNetworkingConfigValue_t* config) override
+    {
+        forwarded.p2pListenPort = port;
+        if (options || config) return 0;
+        listeners[++next] = {};
+        p2pPorts[next]    = port;
+        return next;
+    }
     bool GetListenSocketAddress(HSteamListenSocket id, SteamNetworkingIPAddr* addr) override
     {
-        if (!listeners.count(id)) return false;
+        if (!listeners.count(id) || p2pPorts.count(id)) return false;
         *addr = listeners.at(id);
         return true;
     }
@@ -477,6 +501,7 @@ public:
                 CloseConnection(current->first, 0, nullptr, false);
         }
         listenerConfig.erase(id);
+        p2pPorts.erase(id);
         return listeners.erase(id) != 0;
     }
     void Status(uint32 id, ESteamNetworkingConnectionState state)
@@ -511,6 +536,40 @@ public:
             return a;
         }
         return 0;
+    }
+    // Reaches a P2P listen socket of the game server on port. Steam reports a peer it cannot reach
+    // later, as a state change; so does the fixture.
+    HSteamNetConnection ConnectP2P(const SteamNetworkingIdentity& remote, int port, int options, const SteamNetworkingConfigValue_t* config) override
+    {
+        forwarded.p2pRemoteSteamID = remote.GetSteamID64();
+        forwarded.p2pConnectPort   = port;
+        if (options || config) return 0;
+        const auto a              = ++next;
+        auto&      out            = connections[a];
+        out.p2p                   = true;
+        out.info.m_identityRemote = remote;
+        ApplyRoute(out.info);
+        Status(a, k_ESteamNetworkingConnectionState_Connecting);
+        const auto listen = std::find_if(serverSockets.p2pPorts.begin(), serverSockets.p2pPorts.end(), [&](const auto& item) { return item.second == port; });
+        if (remote.GetSteamID64() != MockGameServerSteamID || listen == serverSockets.p2pPorts.end())
+        {
+            out.info.m_eEndReason = k_ESteamNetConnectionEnd_Misc_P2P_Rendezvous;
+            std::snprintf(out.info.m_szEndDebug, sizeof(out.info.m_szEndDebug), "No P2P listener");
+            Status(a, k_ESteamNetworkingConnectionState_ProblemDetectedLocally);
+            return a;
+        }
+        const auto b            = ++serverSockets.next;
+        auto&      in           = serverSockets.connections[b];
+        out.peer                = &serverSockets;
+        out.remote              = b;
+        in.peer                 = this;
+        in.remote               = a;
+        in.p2p                  = true;
+        in.info.m_hListenSocket = listen->first;
+        in.info.m_identityRemote.SetSteamID64(MockClientSteamID);
+        ApplyRoute(in.info);
+        serverSockets.Status(b, k_ESteamNetworkingConnectionState_Connecting);
+        return a;
     }
     EResult AcceptConnection(HSteamNetConnection id) override
     {
@@ -707,6 +766,26 @@ template <class T> ESteamNetworkingGetConfigValueResult ReadSetting(const std::m
     std::memcpy(result, &value, sizeof(value));
     return it == settings.end() ? k_ESteamNetworkingGetConfigValue_OKInherited : k_ESteamNetworkingGetConfigValue_OK;
 }
+// Steam keeps one relay network status for the process and reports its changes on the client
+// and the game server pipe alike.
+SteamRelayNetworkStatus_t InitialRelayNetworkStatus()
+{
+    SteamRelayNetworkStatus_t status{};
+    status.m_eAvail = status.m_eAvailNetworkConfig = status.m_eAvailAnyRelay = k_ESteamNetworkingAvailability_NeverTried;
+    return status;
+}
+SteamRelayNetworkStatus_t relayStatus = InitialRelayNetworkStatus();
+void                      QueueRelayNetworkStatus()
+{
+    auto data = reinterpret_cast<const char*>(&relayStatus);
+    for (bool gameServer : {false, true})
+        if (gameServer ? serverInitialized : clientInitialized) queue.push_back({SteamRelayNetworkStatus_t::k_iCallback, gameServer, {data, data + sizeof(relayStatus)}});
+}
+// Callbacks of the pipe a shutdown closes, which a restarted session must not receive.
+bool IsSessionCallback(const Queued& q, bool gameServer)
+{
+    return q.gameServer == gameServer && (q.id == SteamNetConnectionStatusChangedCallback_t::k_iCallback || q.id == SteamRelayNetworkStatus_t::k_iCallback);
+}
 class NetworkingUtils final : public StubNetworkingUtils
 {
 public:
@@ -765,6 +844,30 @@ public:
             ReadSetting(listener->second, key, effectiveValue, &effectiveValue);
         return ReadSetting(connection.config, key, effectiveValue, result);
     }
+    ESteamNetworkingAvailability GetRelayNetworkStatus(SteamRelayNetworkStatus_t* details) override
+    {
+        if (details) *details = relayStatus;
+        return relayStatus.m_eAvail;
+    }
+    // InitRelayNetworkAccess calls this with a maximum age of 1e10 seconds. The first call starts
+    // acquiring access, and a call after a failure retries.
+    bool CheckPingDataUpToDate(float maxAge) override
+    {
+        ++forwarded.relayInits;
+        forwarded.relayMaxAge = maxAge;
+        if (relayStatus.m_eAvail == k_ESteamNetworkingAvailability_NeverTried)
+        {
+            relayStatus.m_eAvail = relayStatus.m_eAvailNetworkConfig = relayStatus.m_eAvailAnyRelay = k_ESteamNetworkingAvailability_Attempting;
+            relayStatus.m_bPingMeasurementInProgress                                                = 1;
+            QueueRelayNetworkStatus();
+        }
+        else if (relayStatus.m_eAvail < k_ESteamNetworkingAvailability_Retrying)
+        {
+            relayStatus.m_eAvail = k_ESteamNetworkingAvailability_Retrying;
+            QueueRelayNetworkStatus();
+        }
+        return relayStatus.m_eAvail == k_ESteamNetworkingAvailability_Current;
+    }
     void SetDebugOutputFunction(ESteamNetworkingSocketsDebugOutputType level, FSteamNetworkingSocketsDebugOutput function) override
     {
         forwarded.debugLevel = level;
@@ -803,8 +906,9 @@ extern "C"
     }
     S_API void S_CALLTYPE SteamAPI_Shutdown()
     {
-        std::erase_if(queue, [](const Queued& q) { return !q.gameServer && q.id == SteamNetConnectionStatusChangedCallback_t::k_iCallback; });
-        clientInitialized  = false;
+        std::erase_if(queue, [](const Queued& q) { return IsSessionCallback(q, false); });
+        clientInitialized = false;
+        if (!serverInitialized) relayStatus = InitialRelayNetworkStatus();
         clientSockets.next = 0;
         clientSockets.ResetAuthentication();
         user.lastTicket = 0;
@@ -842,8 +946,9 @@ extern "C"
     }
     S_API void S_CALLTYPE SteamGameServer_Shutdown()
     {
-        std::erase_if(queue, [](const Queued& q) { return q.gameServer && q.id == SteamNetConnectionStatusChangedCallback_t::k_iCallback; });
-        serverInitialized  = false;
+        std::erase_if(queue, [](const Queued& q) { return IsSessionCallback(q, true); });
+        serverInitialized = false;
+        if (!clientInitialized) relayStatus = InitialRelayNetworkStatus();
         serverSockets.next = 0;
         serverSockets.ResetAuthentication();
         server.authSessions.clear();
@@ -888,6 +993,29 @@ extern "C"
         auto& interfaces   = snsInterfaces[gameServer ? 1 : 0];
         interfaces.sockets = sockets != 0;
         interfaces.utils   = utils != 0;
+    }
+    // route is a MOCK_SNS_ROUTE_* value, and flags are the k_nSteamNetworkConnectionInfoFlags_* bits to
+    // report besides Relayed. Both apply to the P2P connections that exist and to later ones.
+    S_API void S_CALLTYPE MockHostSetSNSRoute(int route, int flags)
+    {
+        snsRoute      = route;
+        snsRouteFlags = flags;
+        for (auto* sockets : {&clientSockets, &serverSockets})
+            for (auto& [id, connection] : sockets->connections)
+                if (connection.p2p) ApplyRoute(connection.info);
+    }
+    // Changes the relay network status, which may fill Steam's diagnostics buffer, and reports it on
+    // every initialized pipe.
+    S_API void S_CALLTYPE MockHostSetRelayNetwork(int availability, int networkConfig, int anyRelay, int pingInProgress, const char* debug)
+    {
+        relayStatus.m_eAvail                     = ESteamNetworkingAvailability(availability);
+        relayStatus.m_eAvailNetworkConfig        = ESteamNetworkingAvailability(networkConfig);
+        relayStatus.m_eAvailAnyRelay             = ESteamNetworkingAvailability(anyRelay);
+        relayStatus.m_bPingMeasurementInProgress = pingInProgress;
+        // Like Steam's own buffer, text that fills it is not NUL-terminated.
+        std::memset(relayStatus.m_debugMsg, 0, sizeof(relayStatus.m_debugMsg));
+        std::string(debug ? debug : "").copy(relayStatus.m_debugMsg, sizeof(relayStatus.m_debugMsg));
+        QueueRelayNetworkStatus();
     }
     // fault is a MOCK_SNS_CONFIG_READ_* value that applies to every configuration read.
     S_API void S_CALLTYPE MockHostSetSNSConfigReadFault(int fault) { configReadFault = fault; }

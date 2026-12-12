@@ -3,9 +3,10 @@
 class ISteamNetworkingSockets;
 class ISteamNetworkingUtils;
 struct SteamNetConnectionStatusChangedCallback_t;
+struct SteamRelayNetworkStatus_t;
 
-// SteamNetworkingSockets IP transport (SteamBridge_SNS*) of the host's client and game server
-// sessions. Host.cpp drives these from the session's lifetime and callback dispatch.
+// SteamNetworkingSockets IP and P2P transport (SteamBridge_SNS*) of the host's client and game
+// server sessions. Host.cpp drives these from the session's lifetime and callback dispatch.
 namespace sns
 {
 // Called after the session initialized; sockets may be NULL, which leaves SNS unavailable.
@@ -16,4 +17,5 @@ void StartSession(bool gameServer, ISteamNetworkingSockets* sockets, ISteamNetwo
 // listen sockets, destroys the poll groups and releases every leased message.
 void StopSession(bool gameServer);
 void OnConnectionStatusChanged(bool gameServer, const SteamNetConnectionStatusChangedCallback_t& change);
+void OnRelayNetworkStatusChanged(bool gameServer, const SteamRelayNetworkStatus_t& status);
 } // namespace sns
