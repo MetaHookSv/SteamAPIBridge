@@ -31,6 +31,8 @@ struct Queued
 };
 std::vector<Queued> queue;
 
+// MockHostSetHTMLSurface controls whether ISteamHTMLSurface exists and whether Init fails. Browsers
+// whose user agent is "fail" are reported as failed creations.
 bool htmlAvailable = true, htmlInitFailure = false;
 class MockHTMLSurface final : public ISteamHTMLSurface
 {
@@ -131,7 +133,6 @@ public:
     void JSDialogResponse(HHTMLBrowser, bool) override {}
     void FileLoadDialogResponse(HHTMLBrowser, const char**) override {}
 } htmlSurface;
-
 
 // Reads the protected flags of any callback. A derived class may form a pointer to a protected
 // member of its base and apply it to a base object; casting the callback to Peek, which it is not,
@@ -1088,14 +1089,16 @@ extern "C"
         if (!std::strcmp(version, STEAMNETWORKINGUTILS_INTERFACE_VERSION)) return !steamUser && snsInterfaces[1].utils ? &serverUtils : nullptr;
         return nullptr;
     }
-    S_API void MockHTMLConfigure(bool available, bool failInit)
+    S_API void S_CALLTYPE MockHostSetHTMLSurface(int available, int initFailure)
     {
-        htmlAvailable   = available;
-        htmlInitFailure = failInit;
+        htmlAvailable   = available != 0;
+        htmlInitFailure = initFailure != 0;
     }
-    S_API bool     MockHTMLIdle() { return !htmlSurface.active && htmlSurface.results.empty() && htmlSurface.live.empty(); }
-    S_API unsigned MockHTMLCount() { return unsigned(htmlSurface.live.size()); }
-    S_API void     MockHTMLRestart(unsigned browser)
+    // Nonzero when the surface is shut down and has no pending creation or live browser.
+    S_API int S_CALLTYPE MockHostIsHTMLIdle() { return !htmlSurface.active && htmlSurface.results.empty() && htmlSurface.live.empty(); }
+    S_API int S_CALLTYPE MockHostHTMLBrowserCount() { return int(htmlSurface.live.size()); }
+    // Queues HTML_BrowserRestarted_t, which replaces browser with a new handle.
+    S_API void S_CALLTYPE MockHostRestartHTMLBrowser(uint32_t browser)
     {
         HTML_BrowserRestarted_t event{};
         event.unOldBrowserHandle = browser;

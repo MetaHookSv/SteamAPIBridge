@@ -861,88 +861,148 @@ extern "C"
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_UtilsGetImageRGBA(SteamBridgeImageId image, uint8_t* rgba, uint32_t capacity);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_AppsIsVACBanned(uint32_t* banned);
 
-
-    // Host-only HTML. All calls and callbacks run on the host dispatch thread.
-    // Event pointers (including nullable strings and the full BGRA frame) expire on return.
+    // HTML Surface (ISteamHTMLSurface 005), host client only. A context owns the browsers created
+    // through it and receives their events; contexts share Steam's cookie store. Call these functions
+    // and receive the callbacks on the thread that calls SteamBridge_HostRunCallbacks. Event pointers,
+    // the strings (each of which may be NULL) and the full BGRA frame included, are borrowed for the
+    // duration of the callback. A function that takes a browser returns SB_INVALID_ARGUMENT when the
+    // context does not own it, which includes a handle that SB_HTML_EVENT_RESTARTED replaced and any
+    // call while the host shuts down; otherwise it forwards the call to Steam and returns SB_OK.
     typedef struct SteamBridgeHTMLContext SteamBridgeHTMLContext;
     typedef uint32_t                      SteamBridgeHTMLBrowser;
     typedef uint64_t                      SteamBridgeHTMLRequest;
+    // Values of Steamworks ISteamHTMLSurface::EHTMLMouseButton.
     enum
     {
-        SB_HTML_MOUSE_LEFT,
-        SB_HTML_MOUSE_RIGHT,
-        SB_HTML_MOUSE_MIDDLE
+        SB_HTML_MOUSE_LEFT   = 0,
+        SB_HTML_MOUSE_RIGHT  = 1,
+        SB_HTML_MOUSE_MIDDLE = 2
     };
+    // Bits of Steamworks ISteamHTMLSurface::EHTMLKeyModifiers.
     enum
     {
-        SB_HTML_ALT   = 1,
-        SB_HTML_CTRL  = 2,
-        SB_HTML_SHIFT = 4
+        SB_HTML_MODIFIER_ALT   = 1,
+        SB_HTML_MODIFIER_CTRL  = 2,
+        SB_HTML_MODIFIER_SHIFT = 4
     };
+    // SteamBridgeHTMLEvent kinds and the fields each one sets besides size, kind and browser. Fields
+    // a kind does not name are zero.
     enum
     {
-        SB_HTML_READY = 1,
-        SB_HTML_PAINT,
-        SB_HTML_START_REQUEST,
-        SB_HTML_CLOSE,
-        SB_HTML_URL_CHANGED,
-        SB_HTML_FINISHED,
-        SB_HTML_NEW_TAB,
-        SB_HTML_TITLE,
-        SB_HTML_HISTORY,
-        SB_HTML_HORIZONTAL_SCROLL,
-        SB_HTML_VERTICAL_SCROLL,
-        SB_HTML_LINK,
-        SB_HTML_JS_ALERT,
-        SB_HTML_JS_CONFIRM,
-        SB_HTML_FILE_DIALOG,
-        SB_HTML_NEW_WINDOW,
-        SB_HTML_CURSOR,
-        SB_HTML_STATUS,
-        SB_HTML_SHOW_TOOLTIP,
-        SB_HTML_UPDATE_TOOLTIP,
-        SB_HTML_HIDE_TOOLTIP,
-        SB_HTML_RESTARTED
+        SB_HTML_EVENT_READY             = 1,  // request; browser is zero when Steam created no browser.
+        SB_HTML_EVENT_PAINT             = 2,  // paint (HTML_NeedsPaint_t).
+        SB_HTML_EVENT_START_REQUEST     = 3,  // url, target, postData, redirect; answer with SteamBridge_HTMLAllowStartRequest.
+        SB_HTML_EVENT_CLOSE             = 4,  // The page asked to close the browser.
+        SB_HTML_EVENT_URL_CHANGED       = 5,  // url, postData, redirect, title, newNavigation.
+        SB_HTML_EVENT_FINISHED          = 6,  // url, title.
+        SB_HTML_EVENT_NEW_TAB           = 7,  // url.
+        SB_HTML_EVENT_TITLE             = 8,  // title.
+        SB_HTML_EVENT_HISTORY           = 9,  // canGoBack, canGoForward.
+        SB_HTML_EVENT_HORIZONTAL_SCROLL = 10, // scroll.
+        SB_HTML_EVENT_VERTICAL_SCROLL   = 11, // scroll.
+        SB_HTML_EVENT_LINK              = 12, // url, x, y, input, liveLink; answers SteamBridge_HTMLGetLinkAtPosition.
+        SB_HTML_EVENT_JS_ALERT          = 13, // text; answer with SteamBridge_HTMLJSDialogResponse.
+        SB_HTML_EVENT_JS_CONFIRM        = 14, // text; answer with SteamBridge_HTMLJSDialogResponse.
+        SB_HTML_EVENT_FILE_DIALOG       = 15, // title, initialFile; answer with SteamBridge_HTMLFileLoadDialogResponse.
+        SB_HTML_EVENT_NEW_WINDOW        = 16, // url, x, y, width, height.
+        SB_HTML_EVENT_CURSOR            = 17, // cursor, a Steamworks EHTMLMouseCursor.
+        SB_HTML_EVENT_STATUS            = 18, // text.
+        SB_HTML_EVENT_SHOW_TOOLTIP      = 19, // text.
+        SB_HTML_EVENT_UPDATE_TOOLTIP    = 20, // text.
+        SB_HTML_EVENT_HIDE_TOOLTIP      = 21,
+        SB_HTML_EVENT_RESTARTED         = 22 // oldBrowser; browser replaces it in every later call.
     };
+    // A copy of Steam's HTML_NeedsPaint_t. bgra holds width * height pixels of 4 bytes; the update
+    // rectangle names the part that changed.
     typedef struct SteamBridgeHTMLPaint
     {
         const uint8_t* bgra;
-        uint32_t       width, height, updateX, updateY, updateWidth, updateHeight, scrollX, scrollY;
+        uint32_t       width;
+        uint32_t       height;
+        uint32_t       updateX;
+        uint32_t       updateY;
+        uint32_t       updateWidth;
+        uint32_t       updateHeight;
+        uint32_t       scrollX;
+        uint32_t       scrollY;
         float          pageScale;
-        uint32_t       pageSerial;
+        uint32_t       pageSerial; // Increases with each page load, so frames of an earlier page can be dropped.
     } SteamBridgeHTMLPaint;
+    // A copy of Steam's HTML_HorizontalScroll_t or HTML_VerticalScroll_t.
     typedef struct SteamBridgeHTMLScroll
     {
-        uint32_t maximum, current;
+        uint32_t maximum;
+        uint32_t current;
         float    pageScale;
-        uint32_t visible, pageSize;
+        uint32_t visible;
+        uint32_t pageSize;
     } SteamBridgeHTMLScroll;
+    // The layout follows the pointer width, so it differs between x86 and x64. size is
+    // sizeof(SteamBridgeHTMLEvent) of the bridge that sent the event; fields may only be appended.
     typedef struct SteamBridgeHTMLEvent
     {
-        uint32_t size, kind;
-        // READY reports the request and a zero browser on failure. RESTARTED replaces oldBrowser.
-        SteamBridgeHTMLBrowser browser, oldBrowser;
+        uint32_t               size;
+        uint32_t               kind; // SB_HTML_EVENT_*.
+        SteamBridgeHTMLBrowser browser;
+        SteamBridgeHTMLBrowser oldBrowser;
         SteamBridgeHTMLRequest request;
         SteamBridgeHTMLPaint   paint;
         SteamBridgeHTMLScroll  scroll;
-        const char *           url, *target, *postData, *title, *text, *initialFile;
-        uint32_t               redirect, newNavigation, canGoBack, canGoForward, x, y, width, height, input, liveLink, cursor;
+        const char*            url;
+        const char*            target;
+        const char*            postData;
+        const char*            title;
+        const char*            text;
+        const char*            initialFile;
+        uint32_t               redirect;
+        uint32_t               newNavigation;
+        uint32_t               canGoBack;
+        uint32_t               canGoForward;
+        uint32_t               x;
+        uint32_t               y;
+        uint32_t               width;
+        uint32_t               height;
+        uint32_t               input;
+        uint32_t               liveLink;
+        uint32_t               cursor;
     } SteamBridgeHTMLEvent;
     typedef void(STEAMBRIDGE_CALL* SteamBridgeHTMLCallback)(void* user, const SteamBridgeHTMLEvent* event);
+    // Creates a context; the first one initializes the HTML Surface. *output is cleared on failure.
+    // SB_INVALID_ARGUMENT: output or callback is NULL; SB_UNAVAILABLE: the host client is not active
+    // or shutting down, or the runtime lacks the interface or a callback export; SB_FAILED: Steam
+    // refused to initialize the HTML Surface.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLCreateContext(SteamBridgeHTMLCallback callback, void* user, SteamBridgeHTMLContext** output);
-    STEAMBRIDGE_API void STEAMBRIDGE_CALL              SteamBridge_HTMLDestroyContext(SteamBridgeHTMLContext* context);
+    // Removes the context's browsers and cancels its pending creations; the context is invalid at
+    // once, also when destroyed from its own callback. The last context shuts the HTML Surface down
+    // after the dispatch returns and the cancelled creations are answered. NULL is ignored.
+    STEAMBRIDGE_API void STEAMBRIDGE_CALL SteamBridge_HTMLDestroyContext(SteamBridgeHTMLContext* context);
+    // Asks Steam for a browser; SB_HTML_EVENT_READY with the same *request reports it. userAgent and
+    // userCSS may be NULL. *request is cleared on failure. SB_INVALID_ARGUMENT: request is NULL or the
+    // context is invalid; SB_FAILED: Steam did not start the creation.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLCreateBrowser(SteamBridgeHTMLContext* context, const char* userAgent, const char* userCSS, SteamBridgeHTMLRequest* request);
+    // Cancels a creation that has not reported SB_HTML_EVENT_READY; the event never arrives and the
+    // browser Steam creates is removed. SB_INVALID_ARGUMENT: the context has no such pending request.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLCancelCreateBrowser(SteamBridgeHTMLContext* context, SteamBridgeHTMLRequest request);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLRemoveBrowser(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser);
+    // Sets a cookie in the shared store. host, name and value are required; a NULL path is "/".
+    // expires is an RTime32; secure and httpOnly are booleans.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetCookie(SteamBridgeHTMLContext* context, const char* host, const char* name, const char* value, const char* path, uint32_t expires, uint32_t secure, uint32_t httpOnly);
+    // url is required; postData may be NULL.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLLoadURL(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, const char* url, const char* postData);
+    // width must not be zero.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetSize(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t width, uint32_t height);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLStopLoad(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLReload(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLGoBack(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLGoForward(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser);
+    // Adds a header to the browser's later requests. name is required; value may be NULL.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLAddHeader(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, const char* name, const char* value);
+    // script is required.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLExecuteJavascript(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, const char* script);
+    // Input. Positions are pixels of the browser's surface, button is an SB_HTML_MOUSE_* value, a wheel
+    // delta is pixels and modifiers combine SB_HTML_MODIFIER_* bits; any other button or modifier bit
+    // is SB_INVALID_ARGUMENT. key is the operating system's virtual key code and character a Unicode
+    // code point; a nonzero systemKey keeps the key from also arriving as a typed character.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLMouseMove(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, int32_t x, int32_t y);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLMouseDown(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t button);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLMouseUp(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t button);
@@ -954,9 +1014,15 @@ extern "C"
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetKeyFocus(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t focused);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetHorizontalScroll(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t scroll);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetVerticalScroll(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t scroll);
+    // Zooms the page around x, y (0, 0 when it does not matter); 1.2 is 120%. scale must be finite.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetPageScaleFactor(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, float scale, int32_t x, int32_t y);
+    // A nonzero background treats the page as a background tab: it is throttled and its audio and
+    // video pause.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetBackgroundMode(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t background);
+    // SB_HTML_EVENT_LINK reports the link.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLGetLinkAtPosition(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, int32_t x, int32_t y);
+    // Answers to SB_HTML_EVENT_START_REQUEST, SB_HTML_EVENT_JS_ALERT / SB_HTML_EVENT_JS_CONFIRM and
+    // SB_HTML_EVENT_FILE_DIALOG. files is a NULL-terminated list of paths, or NULL to cancel.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLAllowStartRequest(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t allow);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLJSDialogResponse(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t accepted);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLFileLoadDialogResponse(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, const char** files);

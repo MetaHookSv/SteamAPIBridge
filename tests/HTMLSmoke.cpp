@@ -2,6 +2,7 @@
 // scrolls, so a blank first frame or Chromium error page cannot pass the check.
 #include <SteamAPIBridge.h>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <thread>
 
@@ -10,13 +11,17 @@ namespace
 constexpr unsigned Width = 800, Height = 600;
 constexpr auto     Timeout = std::chrono::seconds(15);
 constexpr auto     Tick    = std::chrono::milliseconds(10);
+// HTMLSmoke.html paints its background #2060a0, which the frame stores as B, G, R.
+constexpr uint8_t  ExpectedBlue = 0xa0, ExpectedGreen = 0x60, ExpectedRed = 0x20;
+constexpr unsigned BytesPerPixel = 4;
 
 struct Smoke
 {
     SteamBridgeHTMLContext* context{};
     SteamBridgeHTMLBrowser  browser{};
     const char*             url{};
-    bool                    painted{}, failed{};
+    bool                    painted{};
+    bool                    failed{};
 
     static void STEAMBRIDGE_CALL Receive(void* user, const SteamBridgeHTMLEvent* event)
     {
@@ -28,32 +33,34 @@ struct Smoke
     {
         switch (event.kind)
         {
-            case SB_HTML_READY:
+            case SB_HTML_EVENT_READY:
                 browser = event.browser;
                 std::printf("Ready %u\n", browser);
                 failed = !browser || SteamBridge_HTMLSetSize(context, browser, Width, Height) != SB_OK || SteamBridge_HTMLLoadURL(context, browser, url, nullptr) != SB_OK;
                 break;
-            case SB_HTML_RESTARTED: browser = event.browser; break;
-            case SB_HTML_START_REQUEST:
+            case SB_HTML_EVENT_RESTARTED:
+                browser = event.browser;
+                break;
+            case SB_HTML_EVENT_START_REQUEST:
                 SteamBridge_HTMLAllowStartRequest(context, event.browser, 1);
                 break;
-            case SB_HTML_JS_ALERT:
-            case SB_HTML_JS_CONFIRM:
+            case SB_HTML_EVENT_JS_ALERT:
+            case SB_HTML_EVENT_JS_CONFIRM:
                 SteamBridge_HTMLJSDialogResponse(context, event.browser, 0);
                 break;
-            case SB_HTML_FILE_DIALOG:
+            case SB_HTML_EVENT_FILE_DIALOG:
                 SteamBridge_HTMLFileLoadDialogResponse(context, event.browser, nullptr);
                 break;
-            case SB_HTML_FINISHED:
+            case SB_HTML_EVENT_FINISHED:
                 std::printf("Finished %s\n", event.title ? event.title : "");
                 break;
-            case SB_HTML_PAINT:
+            case SB_HTML_EVENT_PAINT:
             {
-                const auto& p = event.paint;
-                if (!p.bgra || p.width != Width || p.height != Height) break;
-                const auto* pixel = p.bgra + 4 * ((Height / 2) * Width + Width / 2);
-                std::printf("BGRA %u %u %u %u scroll %u\n", pixel[0], pixel[1], pixel[2], pixel[3], p.scrollY);
-                painted = pixel[0] == 0xa0 && pixel[1] == 0x60 && pixel[2] == 0x20 && p.scrollY > 0;
+                const auto& paint = event.paint;
+                if (!paint.bgra || paint.width != Width || paint.height != Height) break;
+                const auto* pixel = paint.bgra + BytesPerPixel * ((Height / 2) * Width + Width / 2);
+                std::printf("BGRA %u %u %u %u scroll %u\n", pixel[0], pixel[1], pixel[2], pixel[3], paint.scrollY);
+                painted = pixel[0] == ExpectedBlue && pixel[1] == ExpectedGreen && pixel[2] == ExpectedRed && paint.scrollY > 0;
                 break;
             }
         }

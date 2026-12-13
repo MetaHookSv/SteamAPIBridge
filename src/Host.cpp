@@ -1,5 +1,5 @@
-#include "SteamHTMLSurface.h"
 #include "Platform.h"
+#include "SteamHTMLSurface.h"
 #include "SteamNetworkingSockets.h"
 #include <steam/steam_api.h>
 #include <steam/steam_gameserver.h>
@@ -488,7 +488,7 @@ void ShutdownHost()
 void RunPendingShutdown()
 {
     if (host.dispatchDepth) return;
-    html::Retire();
+    html::ShutdownWhenIdle();
     if (host.pendingHostShutdown) ShutdownHost();
     else if (host.pendingServerShutdown)
         ShutdownServer();
@@ -528,10 +528,13 @@ void                                            NetworkingDebugOutput(ESteamNetw
 }
 } // namespace
 
-platform::Module html::Runtime() { return host.module; }
-bool             html::Stopping() { return host.pendingHostShutdown; }
-bool             html::Dispatching() { return host.dispatchDepth != 0; }
-void*            html::FindSurface() { return host.findUser(host.getUser(), STEAMHTMLSURFACE_INTERFACE_VERSION); }
+platform::Module html::RuntimeModule() { return host.module; }
+
+void* html::FindSurfaceInterface() { return host.findUser(host.getUser(), STEAMHTMLSURFACE_INTERFACE_VERSION); }
+
+bool html::IsDispatching() { return host.dispatchDepth != 0; }
+
+bool html::IsHostShuttingDown() { return host.pendingHostShutdown; }
 
 SteamBridgeStatus SteamBridge_HostInit(const char* runtimePath, uint32_t initializeClient)
 {

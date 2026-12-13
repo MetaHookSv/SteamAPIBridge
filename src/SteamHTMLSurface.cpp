@@ -3,6 +3,7 @@
 #include <steam/steam_api.h>
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -14,264 +15,339 @@ struct SteamBridgeHTMLContext
 
 namespace
 {
-constexpr uint32_t                                   ModifierMask = SB_HTML_ALT | SB_HTML_CTRL | SB_HTML_SHIFT;
+// The public mouse buttons and modifier bits are Steam's values, passed through unchanged.
+constexpr bool SameValue(int bridge, int steam) { return bridge == steam; }
+static_assert(SameValue(SB_HTML_MOUSE_LEFT, ISteamHTMLSurface::eHTMLMouseButton_Left) && SameValue(SB_HTML_MOUSE_RIGHT, ISteamHTMLSurface::eHTMLMouseButton_Right) &&
+              SameValue(SB_HTML_MOUSE_MIDDLE, ISteamHTMLSurface::eHTMLMouseButton_Middle));
+static_assert(SameValue(SB_HTML_MODIFIER_ALT, ISteamHTMLSurface::k_eHTMLKeyModifier_AltDown) &&
+              SameValue(SB_HTML_MODIFIER_CTRL, ISteamHTMLSurface::k_eHTMLKeyModifier_CtrlDown) &&
+              SameValue(SB_HTML_MODIFIER_SHIFT, ISteamHTMLSurface::k_eHTMLKeyModifier_ShiftDown));
+// The fields every consumer reads first stay in place.
+static_assert(offsetof(SteamBridgeHTMLEvent, size) == 0 && offsetof(SteamBridgeHTMLEvent, kind) == 4 && offsetof(SteamBridgeHTMLEvent, browser) == 8);
+
+constexpr uint32_t ModifierMask = SB_HTML_MODIFIER_ALT | SB_HTML_MODIFIER_CTRL | SB_HTML_MODIFIER_SHIFT;
+
 ISteamHTMLSurface*                                   surface{};
-decltype(&SteamAPI_RegisterCallResult)               registerResult{};
-decltype(&SteamAPI_UnregisterCallResult)             unregisterResult{};
+decltype(&SteamAPI_RegisterCallResult)               registerCallResult{};
+decltype(&SteamAPI_UnregisterCallResult)             unregisterCallResult{};
 decltype(&SteamAPI_RegisterCallback)                 registerCallback{};
 decltype(&SteamAPI_UnregisterCallback)               unregisterCallback{};
 std::vector<std::unique_ptr<SteamBridgeHTMLContext>> contexts;
 SteamBridgeHTMLRequest                               lastRequest{};
 
-bool Active(SteamBridgeHTMLContext* context)
+bool IsLiveContext(SteamBridgeHTMLContext* context)
 {
-    return !html::Stopping() && std::any_of(contexts.begin(), contexts.end(), [context](const auto& c) { return c.get() == context; });
+    if (html::IsHostShuttingDown()) return false;
+    return std::any_of(contexts.begin(), contexts.end(), [context](const auto& item) { return item.get() == context; });
 }
 
-void Send(SteamBridgeHTMLContext* context, SteamBridgeHTMLEvent& event)
+// Calls the context's callback, which must not unwind into Steam's dispatcher.
+void DeliverEvent(SteamBridgeHTMLContext* context, SteamBridgeHTMLEvent& event)
 {
-    if (!context || html::Stopping()) return;
+    if (!context || html::IsHostShuttingDown()) return;
     event.size = sizeof(event);
     try
     {
         context->callback(context->user, &event);
     }
     catch (...)
-    {} // Never unwind through the native dispatcher.
+    {}
 }
 
-// Keep the registration at a stable address until the outer dispatch returns.
-// A cancelled call still owns its eventual browser until Steam answers.
-struct Browser final : CCallbackBase
+// A browser from its CreateBrowser call until Steam has removed it. The entry is the call result
+// registration, so it keeps a stable address until the outer dispatch returns. An entry without an
+// owner was cancelled or its context destroyed; it still owns the browser Steam eventually creates.
+struct BrowserEntry final : CCallbackBase
 {
     SteamBridgeHTMLContext* owner{};
     SteamBridgeHTMLRequest  request{};
-    SteamAPICall_t          call{};
-    HHTMLBrowser            handle{};
-    Browser() { m_iCallback = HTML_BrowserReady_t::k_iCallback; }
-    int  GetCallbackSizeBytes() override { return sizeof(HTML_BrowserReady_t); }
+    SteamAPICall_t          call{};   // The pending CreateBrowser call, or 0 once answered.
+    HHTMLBrowser            handle{}; // Steam's browser, or 0 before it exists and after removal.
+
+    BrowserEntry() { m_iCallback = HTML_BrowserReady_t::k_iCallback; }
+
+    int GetCallbackSizeBytes() override { return sizeof(HTML_BrowserReady_t); }
+
     void Run(void*) override {}
-    void Run(void* payload, bool failed, SteamAPICall_t result) override
+
+    void Run(void* payload, bool failed, SteamAPICall_t completedCall) override
     {
-        if (!call || call != result) return;
+        if (!call || call != completedCall) return;
         call = 0;
         if (!failed && payload) handle = static_cast<HTML_BrowserReady_t*>(payload)->unBrowserHandle;
-        if (!owner || html::Stopping())
+        if (!owner || html::IsHostShuttingDown())
         {
-            Close();
+            DetachAndRemove();
             return;
         }
         SteamBridgeHTMLEvent event{};
-        event.kind    = SB_HTML_READY;
+        event.kind    = SB_HTML_EVENT_READY;
         event.request = request;
         event.browser = handle;
-        Send(owner, event);
+        DeliverEvent(owner, event);
     }
-    void Close()
+
+    // Detaches the entry from its context and removes Steam's browser, if it exists yet.
+    void DetachAndRemove()
     {
         owner = nullptr;
         if (handle) surface->RemoveBrowser(handle);
         handle = 0;
     }
 };
-std::vector<std::unique_ptr<Browser>> browsers;
-Browser*                              FindBrowser(HHTMLBrowser handle)
+
+std::vector<std::unique_ptr<BrowserEntry>> browsers;
+
+BrowserEntry* FindBrowserEntry(HHTMLBrowser handle)
 {
-    if (handle)
-        for (auto& b : browsers)
-            if (b->handle == handle) return b.get();
+    if (!handle) return nullptr;
+    for (auto& entry : browsers)
+        if (entry->handle == handle) return entry.get();
     return nullptr;
 }
-bool Owns(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser)
+
+// The entry of a browser the live context owns, or NULL.
+BrowserEntry* FindOwnedBrowser(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser)
 {
-    auto* b = FindBrowser(browser);
-    return b && b->owner == context && context && !html::Stopping();
+    if (!context || html::IsHostShuttingDown()) return nullptr;
+    BrowserEntry* entry = FindBrowserEntry(browser);
+    return entry && entry->owner == context ? entry : nullptr;
 }
 
-void Convert(SteamBridgeHTMLEvent& e, const HTML_NeedsPaint_t& p)
+// Runs forward on the surface when the live context owns browser.
+template <class F> SteamBridgeStatus WithOwnedBrowser(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, F forward)
 {
-    e.kind  = SB_HTML_PAINT;
-    e.paint = {reinterpret_cast<const uint8_t*>(p.pBGRA), p.unWide, p.unTall, p.unUpdateX, p.unUpdateY, p.unUpdateWide, p.unUpdateTall, p.unScrollX, p.unScrollY, p.flPageScale, p.unPageSerial};
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_StartRequest_t& p)
-{
-    e.kind     = SB_HTML_START_REQUEST;
-    e.url      = p.pchURL;
-    e.target   = p.pchTarget;
-    e.postData = p.pchPostData;
-    e.redirect = p.bIsRedirect;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_CloseBrowser_t&)
-{
-    e.kind = SB_HTML_CLOSE;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_URLChanged_t& p)
-{
-    e.kind          = SB_HTML_URL_CHANGED;
-    e.url           = p.pchURL;
-    e.postData      = p.pchPostData;
-    e.redirect      = p.bIsRedirect;
-    e.title         = p.pchPageTitle;
-    e.newNavigation = p.bNewNavigation;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_FinishedRequest_t& p)
-{
-    e.kind  = SB_HTML_FINISHED;
-    e.url   = p.pchURL;
-    e.title = p.pchPageTitle;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_OpenLinkInNewTab_t& p)
-{
-    e.kind = SB_HTML_NEW_TAB;
-    e.url  = p.pchURL;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_ChangedTitle_t& p)
-{
-    e.kind  = SB_HTML_TITLE;
-    e.title = p.pchTitle;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_CanGoBackAndForward_t& p)
-{
-    e.kind         = SB_HTML_HISTORY;
-    e.canGoBack    = p.bCanGoBack;
-    e.canGoForward = p.bCanGoForward;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_HorizontalScroll_t& p)
-{
-    e.kind   = SB_HTML_HORIZONTAL_SCROLL;
-    e.scroll = {p.unScrollMax, p.unScrollCurrent, p.flPageScale, p.bVisible, p.unPageSize};
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_VerticalScroll_t& p)
-{
-    e.kind   = SB_HTML_VERTICAL_SCROLL;
-    e.scroll = {p.unScrollMax, p.unScrollCurrent, p.flPageScale, p.bVisible, p.unPageSize};
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_LinkAtPosition_t& p)
-{
-    e.kind     = SB_HTML_LINK;
-    e.url      = p.pchURL;
-    e.x        = p.x;
-    e.y        = p.y;
-    e.input    = p.bInput;
-    e.liveLink = p.bLiveLink;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_JSAlert_t& p)
-{
-    e.kind = SB_HTML_JS_ALERT;
-    e.text = p.pchMessage;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_JSConfirm_t& p)
-{
-    e.kind = SB_HTML_JS_CONFIRM;
-    e.text = p.pchMessage;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_FileOpenDialog_t& p)
-{
-    e.kind        = SB_HTML_FILE_DIALOG;
-    e.title       = p.pchTitle;
-    e.initialFile = p.pchInitialFile;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_NewWindow_t& p)
-{
-    e.kind   = SB_HTML_NEW_WINDOW;
-    e.url    = p.pchURL;
-    e.x      = p.unX;
-    e.y      = p.unY;
-    e.width  = p.unWide;
-    e.height = p.unTall;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_SetCursor_t& p)
-{
-    e.kind   = SB_HTML_CURSOR;
-    e.cursor = p.eMouseCursor;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_StatusText_t& p)
-{
-    e.kind = SB_HTML_STATUS;
-    e.text = p.pchMsg;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_ShowToolTip_t& p)
-{
-    e.kind = SB_HTML_SHOW_TOOLTIP;
-    e.text = p.pchMsg;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_UpdateToolTip_t& p)
-{
-    e.kind = SB_HTML_UPDATE_TOOLTIP;
-    e.text = p.pchMsg;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_HideToolTip_t&)
-{
-    e.kind = SB_HTML_HIDE_TOOLTIP;
-}
-void Convert(SteamBridgeHTMLEvent& e, const HTML_BrowserRestarted_t& p)
-{
-    e.kind       = SB_HTML_RESTARTED;
-    e.oldBrowser = p.unOldBrowserHandle;
+    if (!FindOwnedBrowser(context, browser)) return SB_INVALID_ARGUMENT;
+    forward(*surface);
+    return SB_OK;
 }
 
-template <class T> struct Listener final : CCallbackBase
+bool IsMouseButton(uint32_t button) { return button <= SB_HTML_MOUSE_MIDDLE; }
+
+bool HasOnlyKnownModifiers(uint32_t modifiers) { return (modifiers & ~ModifierMask) == 0; }
+
+ISteamHTMLSurface::EHTMLMouseButton ToSteamMouseButton(uint32_t button) { return static_cast<ISteamHTMLSurface::EHTMLMouseButton>(button); }
+
+ISteamHTMLSurface::EHTMLKeyModifiers ToSteamModifiers(uint32_t modifiers) { return static_cast<ISteamHTMLSurface::EHTMLKeyModifiers>(modifiers); }
+
+// Copy the fields of each Steam callback into the public event; the strings stay borrowed.
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_NeedsPaint_t& paint)
 {
-    Listener() { m_iCallback = T::k_iCallback; }
-    int  GetCallbackSizeBytes() override { return sizeof(T); }
+    event.kind  = SB_HTML_EVENT_PAINT;
+    event.paint = {reinterpret_cast<const uint8_t*>(paint.pBGRA),
+                   paint.unWide,
+                   paint.unTall,
+                   paint.unUpdateX,
+                   paint.unUpdateY,
+                   paint.unUpdateWide,
+                   paint.unUpdateTall,
+                   paint.unScrollX,
+                   paint.unScrollY,
+                   paint.flPageScale,
+                   paint.unPageSerial};
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_StartRequest_t& start)
+{
+    event.kind     = SB_HTML_EVENT_START_REQUEST;
+    event.url      = start.pchURL;
+    event.target   = start.pchTarget;
+    event.postData = start.pchPostData;
+    event.redirect = start.bIsRedirect;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_CloseBrowser_t&) { event.kind = SB_HTML_EVENT_CLOSE; }
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_URLChanged_t& change)
+{
+    event.kind          = SB_HTML_EVENT_URL_CHANGED;
+    event.url           = change.pchURL;
+    event.postData      = change.pchPostData;
+    event.redirect      = change.bIsRedirect;
+    event.title         = change.pchPageTitle;
+    event.newNavigation = change.bNewNavigation;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_FinishedRequest_t& finished)
+{
+    event.kind  = SB_HTML_EVENT_FINISHED;
+    event.url   = finished.pchURL;
+    event.title = finished.pchPageTitle;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_OpenLinkInNewTab_t& link)
+{
+    event.kind = SB_HTML_EVENT_NEW_TAB;
+    event.url  = link.pchURL;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_ChangedTitle_t& title)
+{
+    event.kind  = SB_HTML_EVENT_TITLE;
+    event.title = title.pchTitle;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_CanGoBackAndForward_t& history)
+{
+    event.kind         = SB_HTML_EVENT_HISTORY;
+    event.canGoBack    = history.bCanGoBack;
+    event.canGoForward = history.bCanGoForward;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_HorizontalScroll_t& scroll)
+{
+    event.kind   = SB_HTML_EVENT_HORIZONTAL_SCROLL;
+    event.scroll = {scroll.unScrollMax, scroll.unScrollCurrent, scroll.flPageScale, scroll.bVisible, scroll.unPageSize};
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_VerticalScroll_t& scroll)
+{
+    event.kind   = SB_HTML_EVENT_VERTICAL_SCROLL;
+    event.scroll = {scroll.unScrollMax, scroll.unScrollCurrent, scroll.flPageScale, scroll.bVisible, scroll.unPageSize};
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_LinkAtPosition_t& link)
+{
+    event.kind     = SB_HTML_EVENT_LINK;
+    event.url      = link.pchURL;
+    event.x        = link.x;
+    event.y        = link.y;
+    event.input    = link.bInput;
+    event.liveLink = link.bLiveLink;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_JSAlert_t& alert)
+{
+    event.kind = SB_HTML_EVENT_JS_ALERT;
+    event.text = alert.pchMessage;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_JSConfirm_t& confirm)
+{
+    event.kind = SB_HTML_EVENT_JS_CONFIRM;
+    event.text = confirm.pchMessage;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_FileOpenDialog_t& dialog)
+{
+    event.kind        = SB_HTML_EVENT_FILE_DIALOG;
+    event.title       = dialog.pchTitle;
+    event.initialFile = dialog.pchInitialFile;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_NewWindow_t& window)
+{
+    event.kind   = SB_HTML_EVENT_NEW_WINDOW;
+    event.url    = window.pchURL;
+    event.x      = window.unX;
+    event.y      = window.unY;
+    event.width  = window.unWide;
+    event.height = window.unTall;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_SetCursor_t& cursor)
+{
+    event.kind   = SB_HTML_EVENT_CURSOR;
+    event.cursor = cursor.eMouseCursor;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_StatusText_t& status)
+{
+    event.kind = SB_HTML_EVENT_STATUS;
+    event.text = status.pchMsg;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_ShowToolTip_t& tooltip)
+{
+    event.kind = SB_HTML_EVENT_SHOW_TOOLTIP;
+    event.text = tooltip.pchMsg;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_UpdateToolTip_t& tooltip)
+{
+    event.kind = SB_HTML_EVENT_UPDATE_TOOLTIP;
+    event.text = tooltip.pchMsg;
+}
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_HideToolTip_t&) { event.kind = SB_HTML_EVENT_HIDE_TOOLTIP; }
+
+void FillEvent(SteamBridgeHTMLEvent& event, const HTML_BrowserRestarted_t& restart)
+{
+    event.kind       = SB_HTML_EVENT_RESTARTED;
+    event.oldBrowser = restart.unOldBrowserHandle;
+}
+
+// Routes one Steam browser callback to the context that owns the browser.
+template <class T> struct EventListener final : CCallbackBase
+{
+    EventListener() { m_iCallback = T::k_iCallback; }
+
+    int GetCallbackSizeBytes() override { return sizeof(T); }
+
     void Run(void* data, bool, SteamAPICall_t) override { Run(data); }
+
     void Run(void* data) override
     {
-        if (!data || html::Stopping()) return;
+        if (!data || html::IsHostShuttingDown()) return;
         const auto&          payload = *static_cast<T*>(data);
         SteamBridgeHTMLEvent event{};
         event.browser = payload.unBrowserHandle;
-        Convert(event, payload);
-        auto* browser = FindBrowser(event.oldBrowser ? event.oldBrowser : event.browser);
-        if (!browser) return;
-        if (event.oldBrowser) browser->handle = event.browser;
-        Send(browser->owner, event);
+        FillEvent(event, payload);
+        // A restart names the browser by its old handle and hands the entry the new one.
+        BrowserEntry* entry = FindBrowserEntry(event.oldBrowser ? event.oldBrowser : event.browser);
+        if (!entry) return;
+        if (event.oldBrowser) entry->handle = event.browser;
+        DeliverEvent(entry->owner, event);
     }
 };
 
-template <class T> void Listen(bool enable)
+// Each listener lives for the whole process, so the surface can register it again after a restart.
+template <class T> void SetListenerRegistered(bool registered)
 {
-    static Listener<T> listener;
-    if (enable) registerCallback(&listener, T::k_iCallback);
+    static EventListener<T> listener;
+    if (registered) registerCallback(&listener, T::k_iCallback);
     else
         unregisterCallback(&listener);
 }
-void ListenAll(bool enable)
+
+void SetListenersRegistered(bool registered)
 {
-    Listen<HTML_NeedsPaint_t>(enable);
-    Listen<HTML_StartRequest_t>(enable);
-    Listen<HTML_CloseBrowser_t>(enable);
-    Listen<HTML_URLChanged_t>(enable);
-    Listen<HTML_FinishedRequest_t>(enable);
-    Listen<HTML_OpenLinkInNewTab_t>(enable);
-    Listen<HTML_ChangedTitle_t>(enable);
-    Listen<HTML_CanGoBackAndForward_t>(enable);
-    Listen<HTML_HorizontalScroll_t>(enable);
-    Listen<HTML_VerticalScroll_t>(enable);
-    Listen<HTML_LinkAtPosition_t>(enable);
-    Listen<HTML_JSAlert_t>(enable);
-    Listen<HTML_JSConfirm_t>(enable);
-    Listen<HTML_FileOpenDialog_t>(enable);
-    Listen<HTML_NewWindow_t>(enable);
-    Listen<HTML_SetCursor_t>(enable);
-    Listen<HTML_StatusText_t>(enable);
-    Listen<HTML_ShowToolTip_t>(enable);
-    Listen<HTML_UpdateToolTip_t>(enable);
-    Listen<HTML_HideToolTip_t>(enable);
-    Listen<HTML_BrowserRestarted_t>(enable);
+    SetListenerRegistered<HTML_NeedsPaint_t>(registered);
+    SetListenerRegistered<HTML_StartRequest_t>(registered);
+    SetListenerRegistered<HTML_CloseBrowser_t>(registered);
+    SetListenerRegistered<HTML_URLChanged_t>(registered);
+    SetListenerRegistered<HTML_FinishedRequest_t>(registered);
+    SetListenerRegistered<HTML_OpenLinkInNewTab_t>(registered);
+    SetListenerRegistered<HTML_ChangedTitle_t>(registered);
+    SetListenerRegistered<HTML_CanGoBackAndForward_t>(registered);
+    SetListenerRegistered<HTML_HorizontalScroll_t>(registered);
+    SetListenerRegistered<HTML_VerticalScroll_t>(registered);
+    SetListenerRegistered<HTML_LinkAtPosition_t>(registered);
+    SetListenerRegistered<HTML_JSAlert_t>(registered);
+    SetListenerRegistered<HTML_JSConfirm_t>(registered);
+    SetListenerRegistered<HTML_FileOpenDialog_t>(registered);
+    SetListenerRegistered<HTML_NewWindow_t>(registered);
+    SetListenerRegistered<HTML_SetCursor_t>(registered);
+    SetListenerRegistered<HTML_StatusText_t>(registered);
+    SetListenerRegistered<HTML_ShowToolTip_t>(registered);
+    SetListenerRegistered<HTML_UpdateToolTip_t>(registered);
+    SetListenerRegistered<HTML_HideToolTip_t>(registered);
+    SetListenerRegistered<HTML_BrowserRestarted_t>(registered);
 }
-SteamBridgeStatus Start()
+
+// Resolves the callback exports, initializes the surface and registers the listeners.
+SteamBridgeStatus StartSurface()
 {
-    auto module        = html::Runtime();
-    registerResult     = platform::Resolve<decltype(registerResult)>(module, "SteamAPI_RegisterCallResult");
-    unregisterResult   = platform::Resolve<decltype(unregisterResult)>(module, "SteamAPI_UnregisterCallResult");
-    registerCallback   = platform::Resolve<decltype(registerCallback)>(module, "SteamAPI_RegisterCallback");
-    unregisterCallback = platform::Resolve<decltype(unregisterCallback)>(module, "SteamAPI_UnregisterCallback");
-    auto* api          = static_cast<ISteamHTMLSurface*>(html::FindSurface());
-    if (!api || !registerResult || !unregisterResult || !registerCallback || !unregisterCallback) return SB_UNAVAILABLE;
-    if (!api->Init()) return SB_FAILED;
-    surface = api;
-    ListenAll(true);
+    platform::Module module = html::RuntimeModule();
+    registerCallResult      = platform::Resolve<decltype(registerCallResult)>(module, "SteamAPI_RegisterCallResult");
+    unregisterCallResult    = platform::Resolve<decltype(unregisterCallResult)>(module, "SteamAPI_UnregisterCallResult");
+    registerCallback        = platform::Resolve<decltype(registerCallback)>(module, "SteamAPI_RegisterCallback");
+    unregisterCallback      = platform::Resolve<decltype(unregisterCallback)>(module, "SteamAPI_UnregisterCallback");
+    auto* steamSurface      = static_cast<ISteamHTMLSurface*>(html::FindSurfaceInterface());
+    if (!steamSurface || !registerCallResult || !unregisterCallResult || !registerCallback || !unregisterCallback) return SB_UNAVAILABLE;
+    if (!steamSurface->Init()) return SB_FAILED;
+    surface = steamSurface;
+    SetListenersRegistered(true);
     return SB_OK;
 }
 } // namespace
@@ -279,21 +355,22 @@ SteamBridgeStatus Start()
 void html::Shutdown()
 {
     if (!surface) return;
-    for (auto& b : browsers)
+    for (auto& entry : browsers)
     {
-        b->Close();
-        if (b->call) unregisterResult(b.get(), b->call);
+        entry->DetachAndRemove();
+        if (entry->call) unregisterCallResult(entry.get(), entry->call);
     }
     browsers.clear();
     contexts.clear();
-    ListenAll(false);
+    SetListenersRegistered(false);
     surface->Shutdown();
     surface = nullptr;
 }
-void html::Retire()
+
+void html::ShutdownWhenIdle()
 {
-    if (!surface || Dispatching()) return;
-    std::erase_if(browsers, [](const auto& b) { return !b->call && !b->handle; });
+    if (!surface || IsDispatching()) return;
+    std::erase_if(browsers, [](const auto& entry) { return !entry->call && !entry->handle; });
     if (contexts.empty() && browsers.empty()) Shutdown();
 }
 
@@ -302,7 +379,7 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLCreateContext(SteamBridgeHTML
     if (!output) return SB_INVALID_ARGUMENT;
     *output = nullptr;
     if (!callback) return SB_INVALID_ARGUMENT;
-    if (!SteamBridge_HostIsClientActive() || html::Stopping()) return SB_UNAVAILABLE;
+    if (!SteamBridge_HostIsClientActive() || html::IsHostShuttingDown()) return SB_UNAVAILABLE;
     try
     {
         auto context      = std::make_unique<SteamBridgeHTMLContext>();
@@ -316,7 +393,7 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLCreateContext(SteamBridgeHTML
     }
     if (!surface)
     {
-        auto status = Start();
+        const SteamBridgeStatus status = StartSurface();
         if (status != SB_OK)
         {
             contexts.pop_back();
@@ -326,210 +403,206 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLCreateContext(SteamBridgeHTML
     *output = contexts.back().get();
     return SB_OK;
 }
+
 void STEAMBRIDGE_CALL SteamBridge_HTMLDestroyContext(SteamBridgeHTMLContext* context)
 {
     if (!context) return;
-    for (auto& b : browsers)
-        if (b->owner == context) b->Close();
-    std::erase_if(contexts, [context](const auto& c) { return c.get() == context; });
-    html::Retire();
+    for (auto& entry : browsers)
+        if (entry->owner == context) entry->DetachAndRemove();
+    std::erase_if(contexts, [context](const auto& item) { return item.get() == context; });
+    html::ShutdownWhenIdle();
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLCreateBrowser(SteamBridgeHTMLContext* context, const char* userAgent, const char* userCSS, SteamBridgeHTMLRequest* request)
 {
     if (!request) return SB_INVALID_ARGUMENT;
     *request = 0;
-    if (!Active(context)) return SB_INVALID_ARGUMENT;
+    if (!IsLiveContext(context)) return SB_INVALID_ARGUMENT;
     try
     {
-        browsers.push_back(std::make_unique<Browser>());
+        browsers.push_back(std::make_unique<BrowserEntry>());
     }
     catch (...)
     {
         return SB_FAILED;
     }
-    auto& b = *browsers.back();
-    b.owner = context;
-    b.call  = surface->CreateBrowser(userAgent, userCSS);
-    if (!b.call)
+    BrowserEntry& entry = *browsers.back();
+    entry.owner         = context;
+    entry.call          = surface->CreateBrowser(userAgent, userCSS);
+    if (!entry.call)
     {
         browsers.pop_back();
         return SB_FAILED;
     }
-    b.request = ++lastRequest;
-    *request  = b.request;
-    registerResult(&b, b.call);
+    entry.request = ++lastRequest;
+    *request      = entry.request;
+    registerCallResult(&entry, entry.call);
     return SB_OK;
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLCancelCreateBrowser(SteamBridgeHTMLContext* context, SteamBridgeHTMLRequest request)
 {
-    for (auto& b : browsers)
-        if (context && b->owner == context && b->request == request && b->call)
+    if (!context) return SB_INVALID_ARGUMENT;
+    for (auto& entry : browsers)
+    {
+        if (entry->owner == context && entry->request == request && entry->call)
         {
-            b->owner = nullptr;
+            // The entry stays registered and removes the browser when Steam answers.
+            entry->owner = nullptr;
             return SB_OK;
         }
+    }
     return SB_INVALID_ARGUMENT;
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLRemoveBrowser(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    FindBrowser(browser)->Close();
-    html::Retire();
+    BrowserEntry* entry = FindOwnedBrowser(context, browser);
+    if (!entry) return SB_INVALID_ARGUMENT;
+    entry->DetachAndRemove();
+    html::ShutdownWhenIdle();
     return SB_OK;
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetCookie(SteamBridgeHTMLContext* context, const char* host, const char* name, const char* value, const char* path, uint32_t expires, uint32_t secure, uint32_t httpOnly)
 {
-    if (!Active(context) || !host || !name || !value) return SB_INVALID_ARGUMENT;
+    if (!IsLiveContext(context) || !host || !name || !value) return SB_INVALID_ARGUMENT;
     surface->SetCookie(host, name, value, path ? path : "/", expires, secure != 0, httpOnly != 0);
     return SB_OK;
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLLoadURL(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, const char* url, const char* postData)
 {
-    if (!Owns(context, browser) || !url) return SB_INVALID_ARGUMENT;
-    surface->LoadURL(browser, url, postData);
-    return SB_OK;
+    if (!url) return SB_INVALID_ARGUMENT;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.LoadURL(browser, url, postData); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetSize(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t width, uint32_t height)
 {
-    if (!Owns(context, browser) || !width) return SB_INVALID_ARGUMENT;
-    surface->SetSize(browser, width, height);
-    return SB_OK;
+    if (!width) return SB_INVALID_ARGUMENT;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.SetSize(browser, width, height); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLStopLoad(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    surface->StopLoad(browser);
-    return SB_OK;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.StopLoad(browser); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLReload(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    surface->Reload(browser);
-    return SB_OK;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.Reload(browser); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLGoBack(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    surface->GoBack(browser);
-    return SB_OK;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.GoBack(browser); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLGoForward(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    surface->GoForward(browser);
-    return SB_OK;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.GoForward(browser); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLAddHeader(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, const char* name, const char* value)
 {
-    if (!Owns(context, browser) || !name) return SB_INVALID_ARGUMENT;
-    surface->AddHeader(browser, name, value);
-    return SB_OK;
+    if (!name) return SB_INVALID_ARGUMENT;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.AddHeader(browser, name, value); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLExecuteJavascript(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, const char* script)
 {
-    if (!Owns(context, browser) || !script) return SB_INVALID_ARGUMENT;
-    surface->ExecuteJavascript(browser, script);
-    return SB_OK;
+    if (!script) return SB_INVALID_ARGUMENT;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.ExecuteJavascript(browser, script); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLMouseMove(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, int32_t x, int32_t y)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    surface->MouseMove(browser, x, y);
-    return SB_OK;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.MouseMove(browser, x, y); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLMouseDown(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t button)
 {
-    if (!Owns(context, browser) || button > SB_HTML_MOUSE_MIDDLE) return SB_INVALID_ARGUMENT;
-    surface->MouseDown(browser, static_cast<ISteamHTMLSurface::EHTMLMouseButton>(button));
-    return SB_OK;
+    if (!IsMouseButton(button)) return SB_INVALID_ARGUMENT;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.MouseDown(browser, ToSteamMouseButton(button)); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLMouseUp(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t button)
 {
-    if (!Owns(context, browser) || button > SB_HTML_MOUSE_MIDDLE) return SB_INVALID_ARGUMENT;
-    surface->MouseUp(browser, static_cast<ISteamHTMLSurface::EHTMLMouseButton>(button));
-    return SB_OK;
+    if (!IsMouseButton(button)) return SB_INVALID_ARGUMENT;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.MouseUp(browser, ToSteamMouseButton(button)); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLMouseDoubleClick(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t button)
 {
-    if (!Owns(context, browser) || button > SB_HTML_MOUSE_MIDDLE) return SB_INVALID_ARGUMENT;
-    surface->MouseDoubleClick(browser, static_cast<ISteamHTMLSurface::EHTMLMouseButton>(button));
-    return SB_OK;
+    if (!IsMouseButton(button)) return SB_INVALID_ARGUMENT;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.MouseDoubleClick(browser, ToSteamMouseButton(button)); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLMouseWheel(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, int32_t pixels)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    surface->MouseWheel(browser, pixels);
-    return SB_OK;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.MouseWheel(browser, pixels); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLKeyDown(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t key, uint32_t modifiers, uint32_t systemKey)
 {
-    if (!Owns(context, browser) || modifiers > ModifierMask) return SB_INVALID_ARGUMENT;
-    surface->KeyDown(browser, key, static_cast<ISteamHTMLSurface::EHTMLKeyModifiers>(modifiers), systemKey != 0);
-    return SB_OK;
+    if (!HasOnlyKnownModifiers(modifiers)) return SB_INVALID_ARGUMENT;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.KeyDown(browser, key, ToSteamModifiers(modifiers), systemKey != 0); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLKeyUp(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t key, uint32_t modifiers)
 {
-    if (!Owns(context, browser) || modifiers > ModifierMask) return SB_INVALID_ARGUMENT;
-    surface->KeyUp(browser, key, static_cast<ISteamHTMLSurface::EHTMLKeyModifiers>(modifiers));
-    return SB_OK;
+    if (!HasOnlyKnownModifiers(modifiers)) return SB_INVALID_ARGUMENT;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.KeyUp(browser, key, ToSteamModifiers(modifiers)); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLKeyChar(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t character, uint32_t modifiers)
 {
-    if (!Owns(context, browser) || modifiers > ModifierMask) return SB_INVALID_ARGUMENT;
-    surface->KeyChar(browser, character, static_cast<ISteamHTMLSurface::EHTMLKeyModifiers>(modifiers));
-    return SB_OK;
+    if (!HasOnlyKnownModifiers(modifiers)) return SB_INVALID_ARGUMENT;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.KeyChar(browser, character, ToSteamModifiers(modifiers)); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetKeyFocus(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t focused)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    surface->SetKeyFocus(browser, focused);
-    return SB_OK;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.SetKeyFocus(browser, focused != 0); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetHorizontalScroll(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t scroll)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    surface->SetHorizontalScroll(browser, scroll);
-    return SB_OK;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.SetHorizontalScroll(browser, scroll); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetVerticalScroll(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t scroll)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    surface->SetVerticalScroll(browser, scroll);
-    return SB_OK;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.SetVerticalScroll(browser, scroll); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetPageScaleFactor(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, float scale, int32_t x, int32_t y)
 {
-    if (!Owns(context, browser) || !std::isfinite(scale)) return SB_INVALID_ARGUMENT;
-    surface->SetPageScaleFactor(browser, scale, x, y);
-    return SB_OK;
+    if (!std::isfinite(scale)) return SB_INVALID_ARGUMENT;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.SetPageScaleFactor(browser, scale, x, y); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetBackgroundMode(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t background)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    surface->SetBackgroundMode(browser, background);
-    return SB_OK;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.SetBackgroundMode(browser, background != 0); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLGetLinkAtPosition(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, int32_t x, int32_t y)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    surface->GetLinkAtPosition(browser, x, y);
-    return SB_OK;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.GetLinkAtPosition(browser, x, y); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLAllowStartRequest(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t allow)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    surface->AllowStartRequest(browser, allow);
-    return SB_OK;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.AllowStartRequest(browser, allow != 0); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLJSDialogResponse(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t accepted)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    surface->JSDialogResponse(browser, accepted);
-    return SB_OK;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.JSDialogResponse(browser, accepted != 0); });
 }
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLFileLoadDialogResponse(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, const char** files)
 {
-    if (!Owns(context, browser)) return SB_INVALID_ARGUMENT;
-    surface->FileLoadDialogResponse(browser, files);
-    return SB_OK;
+    return WithOwnedBrowser(context, browser, [&](ISteamHTMLSurface& steam) { steam.FileLoadDialogResponse(browser, files); });
 }
