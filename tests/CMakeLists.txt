@@ -67,3 +67,12 @@ if(WIN32)
 endif()
 # Manual check against a real Steam client; see HostSmoke.cpp.
 steambridge_add_test_executable(SteamBridgeHostSmoke HostSmoke.cpp)
+
+steambridge_add_test_executable(SteamBridgeHTML SteamHTMLSurface.cpp)
+target_link_libraries(SteamBridgeHTML PRIVATE SteamBridgeMockHost)
+add_test(NAME SteamBridge.HTML COMMAND SteamBridgeHTML "$<TARGET_FILE:SteamBridgeMockHost>")
+if(WIN32)
+    set_target_properties(SteamBridgeMockHost PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${steambridge_test_bin}")
+endif()
+# Manual check against a logged-in Steam client.
+steambridge_add_test_executable(SteamBridgeHTMLSmoke HTMLSmoke.cpp)

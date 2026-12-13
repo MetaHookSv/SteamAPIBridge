@@ -861,6 +861,105 @@ extern "C"
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_UtilsGetImageRGBA(SteamBridgeImageId image, uint8_t* rgba, uint32_t capacity);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_AppsIsVACBanned(uint32_t* banned);
 
+
+    // Host-only HTML. All calls and callbacks run on the host dispatch thread.
+    // Event pointers (including nullable strings and the full BGRA frame) expire on return.
+    typedef struct SteamBridgeHTMLContext SteamBridgeHTMLContext;
+    typedef uint32_t                      SteamBridgeHTMLBrowser;
+    typedef uint64_t                      SteamBridgeHTMLRequest;
+    enum
+    {
+        SB_HTML_MOUSE_LEFT,
+        SB_HTML_MOUSE_RIGHT,
+        SB_HTML_MOUSE_MIDDLE
+    };
+    enum
+    {
+        SB_HTML_ALT   = 1,
+        SB_HTML_CTRL  = 2,
+        SB_HTML_SHIFT = 4
+    };
+    enum
+    {
+        SB_HTML_READY = 1,
+        SB_HTML_PAINT,
+        SB_HTML_START_REQUEST,
+        SB_HTML_CLOSE,
+        SB_HTML_URL_CHANGED,
+        SB_HTML_FINISHED,
+        SB_HTML_NEW_TAB,
+        SB_HTML_TITLE,
+        SB_HTML_HISTORY,
+        SB_HTML_HORIZONTAL_SCROLL,
+        SB_HTML_VERTICAL_SCROLL,
+        SB_HTML_LINK,
+        SB_HTML_JS_ALERT,
+        SB_HTML_JS_CONFIRM,
+        SB_HTML_FILE_DIALOG,
+        SB_HTML_NEW_WINDOW,
+        SB_HTML_CURSOR,
+        SB_HTML_STATUS,
+        SB_HTML_SHOW_TOOLTIP,
+        SB_HTML_UPDATE_TOOLTIP,
+        SB_HTML_HIDE_TOOLTIP,
+        SB_HTML_RESTARTED
+    };
+    typedef struct SteamBridgeHTMLPaint
+    {
+        const uint8_t* bgra;
+        uint32_t       width, height, updateX, updateY, updateWidth, updateHeight, scrollX, scrollY;
+        float          pageScale;
+        uint32_t       pageSerial;
+    } SteamBridgeHTMLPaint;
+    typedef struct SteamBridgeHTMLScroll
+    {
+        uint32_t maximum, current;
+        float    pageScale;
+        uint32_t visible, pageSize;
+    } SteamBridgeHTMLScroll;
+    typedef struct SteamBridgeHTMLEvent
+    {
+        uint32_t size, kind;
+        // READY reports the request and a zero browser on failure. RESTARTED replaces oldBrowser.
+        SteamBridgeHTMLBrowser browser, oldBrowser;
+        SteamBridgeHTMLRequest request;
+        SteamBridgeHTMLPaint   paint;
+        SteamBridgeHTMLScroll  scroll;
+        const char *           url, *target, *postData, *title, *text, *initialFile;
+        uint32_t               redirect, newNavigation, canGoBack, canGoForward, x, y, width, height, input, liveLink, cursor;
+    } SteamBridgeHTMLEvent;
+    typedef void(STEAMBRIDGE_CALL* SteamBridgeHTMLCallback)(void* user, const SteamBridgeHTMLEvent* event);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLCreateContext(SteamBridgeHTMLCallback callback, void* user, SteamBridgeHTMLContext** output);
+    STEAMBRIDGE_API void STEAMBRIDGE_CALL              SteamBridge_HTMLDestroyContext(SteamBridgeHTMLContext* context);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLCreateBrowser(SteamBridgeHTMLContext* context, const char* userAgent, const char* userCSS, SteamBridgeHTMLRequest* request);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLCancelCreateBrowser(SteamBridgeHTMLContext* context, SteamBridgeHTMLRequest request);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLRemoveBrowser(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetCookie(SteamBridgeHTMLContext* context, const char* host, const char* name, const char* value, const char* path, uint32_t expires, uint32_t secure, uint32_t httpOnly);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLLoadURL(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, const char* url, const char* postData);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetSize(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t width, uint32_t height);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLStopLoad(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLReload(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLGoBack(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLGoForward(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLAddHeader(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, const char* name, const char* value);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLExecuteJavascript(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, const char* script);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLMouseMove(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, int32_t x, int32_t y);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLMouseDown(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t button);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLMouseUp(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t button);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLMouseDoubleClick(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t button);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLMouseWheel(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, int32_t pixels);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLKeyDown(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t key, uint32_t modifiers, uint32_t systemKey);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLKeyUp(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t key, uint32_t modifiers);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLKeyChar(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t character, uint32_t modifiers);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetKeyFocus(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t focused);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetHorizontalScroll(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t scroll);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetVerticalScroll(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t scroll);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetPageScaleFactor(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, float scale, int32_t x, int32_t y);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLSetBackgroundMode(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t background);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLGetLinkAtPosition(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, int32_t x, int32_t y);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLAllowStartRequest(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t allow);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLJSDialogResponse(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, uint32_t accepted);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_HTMLFileLoadDialogResponse(SteamBridgeHTMLContext* context, SteamBridgeHTMLBrowser browser, const char** files);
 #ifdef __cplusplus
 }
 #endif
