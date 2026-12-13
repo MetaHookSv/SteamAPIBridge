@@ -412,3 +412,27 @@ game (FakeIP traffic also needs a second Steam account).
 
 The SDK notice is installed with the runtime. Historical ABI declarations derive
 from Valve Steamworks headers; see their provenance in `src/LegacyInterfaces.h`.
+
+### HTML Surface (host client only)
+
+After host client initialization, call `SteamBridge_HTMLCreateContext` on the dispatch
+thread. HTML Surface 005 is optional. The first context starts it and contexts share
+the Steam cookie store. Each browser belongs to one context. Pump only
+`SteamBridge_HostRunCallbacks`. A successful create request receives `SB_HTML_EVENT_READY`
+with its request ID and a browser handle (zero on failure). Cancel an outstanding
+request or remove a ready browser. On `SB_HTML_EVENT_RESTARTED`, replace the old handle
+before further calls. Destroying a context invalidates it immediately. The bridge
+drains cancelled results before stopping the shared surface, or unregisters them
+at host shutdown.
+
+Copy borrowed strings and the full BGRA frame before returning from the callback
+if dispatching later. Reply to each start request, JS alert/confirm and file dialog
+with AllowStartRequest, JSDialogResponse and FileLoadDialogResponse respectively.
+Pass null to cancel file selection. Mouse buttons use the SB_HTML_MOUSE constants,
+wheel deltas are pixels and keyboard modifiers use SB_HTML_MODIFIER_ALT/CTRL/SHIFT.
+
+For a manual check, run `SteamBridgeHTMLSmoke <absolute-runtime-path> <page-URL>`
+from a directory containing the game's steam_appid.txt with Steam logged in.
+Use the file URI of tests/HTMLSmoke.html or serve that fixture over local HTTP.
+The executable checks the scripted BGRA color and scrolling twice across context
+teardown. CTest uses the simulated host and requires no running Steam client.

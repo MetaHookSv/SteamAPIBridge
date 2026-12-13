@@ -31,6 +31,109 @@ struct Queued
 };
 std::vector<Queued> queue;
 
+// MockHostSetHTMLSurface controls whether ISteamHTMLSurface exists and whether Init fails. Browsers
+// whose user agent is "fail" are reported as failed creations.
+bool htmlAvailable = true, htmlInitFailure = false;
+class MockHTMLSurface final : public ISteamHTMLSurface
+{
+public:
+    bool                                     active{};
+    SteamAPICall_t                           lastCall{};
+    HHTMLBrowser                             lastBrowser{};
+    std::set<HHTMLBrowser>                   live;
+    std::map<SteamAPICall_t, CCallbackBase*> results;
+    std::set<SteamAPICall_t>                 failed;
+    template <class T> void                  Queue(const T& payload)
+    {
+        auto data = reinterpret_cast<const char*>(&payload);
+        queue.push_back({T::k_iCallback, false, {data, data + sizeof(T)}});
+    }
+    void Complete()
+    {
+        // Deliberately answer newest first.
+        auto pending = results;
+        for (auto it = pending.rbegin(); it != pending.rend(); ++it)
+        {
+            auto [id, callback] = *it;
+            if (!results.erase(id)) continue;
+            HTML_BrowserReady_t ready{};
+            bool                failure = failed.erase(id) != 0;
+            if (!failure)
+            {
+                ready.unBrowserHandle = ++lastBrowser;
+                live.insert(lastBrowser);
+            }
+            callback->Run(&ready, failure, id);
+        }
+    }
+    bool Init() override
+    {
+        if (active || htmlInitFailure) return false;
+        active = true;
+        return true;
+    }
+    bool Shutdown() override
+    {
+        active = false;
+        return true;
+    }
+    SteamAPICall_t CreateBrowser(const char* agent, const char*) override
+    {
+        if (!active) return 0;
+        ++lastCall;
+        if (agent && !std::strcmp(agent, "fail")) failed.insert(lastCall);
+        return lastCall;
+    }
+    void RemoveBrowser(HHTMLBrowser browser) override { live.erase(browser); }
+    void LoadURL(HHTMLBrowser browser, const char*, const char*) override
+    {
+        HTML_StartRequest_t start{};
+        start.unBrowserHandle = browser;
+        start.pchURL          = "https://example.invalid/";
+        Queue(start);
+    }
+    void AllowStartRequest(HHTMLBrowser browser, bool allow) override
+    {
+        if (!allow) return;
+        HTML_NeedsPaint_t paint{};
+        paint.unBrowserHandle = browser;
+        paint.pBGRA           = "BGRA";
+        paint.unWide = paint.unTall = 1;
+        Queue(paint);
+    }
+    void SetSize(HHTMLBrowser, uint32, uint32) override {}
+    void StopLoad(HHTMLBrowser) override {}
+    void Reload(HHTMLBrowser) override {}
+    void GoBack(HHTMLBrowser) override {}
+    void GoForward(HHTMLBrowser) override {}
+    void AddHeader(HHTMLBrowser, const char*, const char*) override {}
+    void ExecuteJavascript(HHTMLBrowser, const char*) override {}
+    void MouseUp(HHTMLBrowser, EHTMLMouseButton) override {}
+    void MouseDown(HHTMLBrowser, EHTMLMouseButton) override {}
+    void MouseDoubleClick(HHTMLBrowser, EHTMLMouseButton) override {}
+    void MouseMove(HHTMLBrowser, int, int) override {}
+    void MouseWheel(HHTMLBrowser, int32) override {}
+    void KeyDown(HHTMLBrowser, uint32, EHTMLKeyModifiers, bool) override {}
+    void KeyUp(HHTMLBrowser, uint32, EHTMLKeyModifiers) override {}
+    void KeyChar(HHTMLBrowser, uint32, EHTMLKeyModifiers) override {}
+    void SetHorizontalScroll(HHTMLBrowser, uint32) override {}
+    void SetVerticalScroll(HHTMLBrowser, uint32) override {}
+    void SetKeyFocus(HHTMLBrowser, bool) override {}
+    void ViewSource(HHTMLBrowser) override {}
+    void CopyToClipboard(HHTMLBrowser) override {}
+    void PasteFromClipboard(HHTMLBrowser) override {}
+    void Find(HHTMLBrowser, const char*, bool, bool) override {}
+    void StopFind(HHTMLBrowser) override {}
+    void GetLinkAtPosition(HHTMLBrowser, int, int) override {}
+    void SetCookie(const char*, const char*, const char*, const char*, RTime32, bool, bool) override {}
+    void SetPageScaleFactor(HHTMLBrowser, float, int, int) override {}
+    void SetBackgroundMode(HHTMLBrowser, bool) override {}
+    void SetDPIScalingFactor(HHTMLBrowser, float) override {}
+    void OpenDeveloperTools(HHTMLBrowser) override {}
+    void JSDialogResponse(HHTMLBrowser, bool) override {}
+    void FileLoadDialogResponse(HHTMLBrowser, const char**) override {}
+} htmlSurface;
+
 // Reads the protected flags of any callback. A derived class may form a pointer to a protected
 // member of its base and apply it to a base object; casting the callback to Peek, which it is not,
 // would be undefined behavior.
@@ -940,11 +1043,13 @@ extern "C"
         answers.clear();
         for (auto& answer : pending)
             answer();
+        htmlSurface.Complete();
         Dispatch(false);
     }
     S_API HSteamUser S_CALLTYPE SteamAPI_GetHSteamUser() { return 1; }
     S_API void* S_CALLTYPE      SteamInternal_FindOrCreateUserInterface(HSteamUser steamUser, const char* version)
     {
+        if (!std::strcmp(version, STEAMHTMLSURFACE_INTERFACE_VERSION)) return htmlAvailable ? &htmlSurface : nullptr;
         if (!std::strcmp(version, STEAMUSER_INTERFACE_VERSION)) return &user;
         if (!std::strcmp(version, STEAMAPPS_INTERFACE_VERSION)) return appsAvailable ? &apps : nullptr;
         if (!std::strcmp(version, STEAMFRIENDS_INTERFACE_VERSION)) return friendsAvailable ? &friends : nullptr;
@@ -984,6 +1089,26 @@ extern "C"
         if (!std::strcmp(version, STEAMNETWORKINGUTILS_INTERFACE_VERSION)) return !steamUser && snsInterfaces[1].utils ? &serverUtils : nullptr;
         return nullptr;
     }
+    S_API void S_CALLTYPE MockHostSetHTMLSurface(int available, int initFailure)
+    {
+        htmlAvailable   = available != 0;
+        htmlInitFailure = initFailure != 0;
+    }
+    // Nonzero when the surface is shut down and has no pending creation or live browser.
+    S_API int S_CALLTYPE MockHostIsHTMLIdle() { return !htmlSurface.active && htmlSurface.results.empty() && htmlSurface.live.empty(); }
+    S_API int S_CALLTYPE MockHostHTMLBrowserCount() { return int(htmlSurface.live.size()); }
+    // Queues HTML_BrowserRestarted_t, which replaces browser with a new handle.
+    S_API void S_CALLTYPE MockHostRestartHTMLBrowser(uint32_t browser)
+    {
+        HTML_BrowserRestarted_t event{};
+        event.unOldBrowserHandle = browser;
+        event.unBrowserHandle    = ++htmlSurface.lastBrowser;
+        htmlSurface.live.erase(browser);
+        htmlSurface.live.insert(event.unBrowserHandle);
+        htmlSurface.Queue(event);
+    }
+    S_API void S_CALLTYPE SteamAPI_RegisterCallResult(CCallbackBase* callback, SteamAPICall_t id) { htmlSurface.results[id] = callback; }
+    S_API void S_CALLTYPE SteamAPI_UnregisterCallResult(CCallbackBase*, SteamAPICall_t id) { htmlSurface.results.erase(id); }
     S_API void S_CALLTYPE SteamAPI_RegisterCallback(CCallbackBase* callback, int) { callbacks.push_back(callback); }
     S_API void S_CALLTYPE SteamAPI_UnregisterCallback(CCallbackBase* callback)
     {
