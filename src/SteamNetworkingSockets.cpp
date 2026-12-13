@@ -17,8 +17,12 @@ static_assert(sizeof(SteamBridgeSNSMessage) == 48 && offsetof(SteamBridgeSNSMess
               offsetof(SteamBridgeSNSMessage, reserved) == 44);
 static_assert(sizeof(SteamBridgeSNSRealTimeStatus) == 40 && offsetof(SteamBridgeSNSRealTimeStatus, sendRate) == 24);
 static_assert(sizeof(SteamBridgeSNSAuthenticationStatus) == 260 && offsetof(SteamBridgeSNSAuthenticationStatus, debug) == 4);
+static_assert(sizeof(SteamBridgeSNSRouteInfo) == 20 && offsetof(SteamBridgeSNSRouteInfo, remotePOP) == 16);
+static_assert(sizeof(SteamBridgeSNSRelayNetworkStatus) == 272 && offsetof(SteamBridgeSNSRelayNetworkStatus, debug) == 16);
+static_assert(sizeof(SteamBridgeSNSRelayNetworkEvent) == 276 && offsetof(SteamBridgeSNSRelayNetworkEvent, status) == 4);
 static_assert(SB_SNS_DEBUG_BYTES == k_cchSteamNetworkingMaxConnectionCloseReason);
 static_assert(SB_SNS_AUTHENTICATION_DEBUG_BYTES == sizeof(SteamNetAuthenticationStatus_t::m_debugMsg));
+static_assert(SB_SNS_RELAY_DEBUG_BYTES == sizeof(SteamRelayNetworkStatus_t::m_debugMsg));
 // The public sizes and configuration keys are Steam's values, passed through unchanged.
 constexpr bool SameValue(int bridge, int steam) { return bridge == steam; }
 static_assert(SameValue(SB_SNS_ADDRESS_STRING_BYTES, SteamNetworkingIPAddr::k_cchMaxString));
@@ -45,11 +49,18 @@ static_assert(SameValue(SB_SNS_AVAILABILITY_CANNOT_TRY, k_ESteamNetworkingAvaila
               SameValue(SB_SNS_AVAILABILITY_UNKNOWN, k_ESteamNetworkingAvailability_Unknown) && SameValue(SB_SNS_AVAILABILITY_NEVER_TRIED, k_ESteamNetworkingAvailability_NeverTried) &&
               SameValue(SB_SNS_AVAILABILITY_WAITING, k_ESteamNetworkingAvailability_Waiting) && SameValue(SB_SNS_AVAILABILITY_ATTEMPTING, k_ESteamNetworkingAvailability_Attempting) &&
               SameValue(SB_SNS_AVAILABILITY_CURRENT, k_ESteamNetworkingAvailability_Current));
+static_assert(SameValue(SB_SNS_CONNECTION_FLAG_UNAUTHENTICATED, k_nSteamNetworkConnectionInfoFlags_Unauthenticated) &&
+              SameValue(SB_SNS_CONNECTION_FLAG_UNENCRYPTED, k_nSteamNetworkConnectionInfoFlags_Unencrypted) &&
+              SameValue(SB_SNS_CONNECTION_FLAG_LOOPBACK_BUFFERS, k_nSteamNetworkConnectionInfoFlags_LoopbackBuffers) &&
+              SameValue(SB_SNS_CONNECTION_FLAG_FAST, k_nSteamNetworkConnectionInfoFlags_Fast) && SameValue(SB_SNS_CONNECTION_FLAG_RELAYED, k_nSteamNetworkConnectionInfoFlags_Relayed) &&
+              SameValue(SB_SNS_CONNECTION_FLAG_DUAL_WIFI, k_nSteamNetworkConnectionInfoFlags_DualWifi));
 
 namespace
 {
 constexpr uint32_t ClientRole = 0, ServerRole = 1;
 constexpr uint32_t InvalidHandle = SB_SNS_INVALID_HANDLE;
+// The transport of a handle that is not a connection or listen socket, or of an unknown handle.
+constexpr uint32_t NoTransport = 0;
 
 // Public handle IDs come from one sequence shared by both sessions and every handle kind, and
 // are never reused, not even after a restart. A handle therefore identifies its session, and a
@@ -62,14 +73,15 @@ class HandleTable
 {
 public:
     // Returns the new public ID, or 0 when native is 0 or the ID could not be recorded.
-    // listener is the public listen socket an accepted connection arrived on.
-    uint32_t Add(uint32_t native, uint32_t listener = InvalidHandle)
+    // transport is the SB_SNS_TRANSPORT_* of a connection or listen socket, and listener the public
+    // listen socket an accepted connection arrived on.
+    uint32_t Add(uint32_t native, uint32_t transport = NoTransport, uint32_t listener = InvalidHandle)
     {
         if (!native || lastHandleID == UINT32_MAX) return InvalidHandle;
         const uint32_t id = ++lastHandleID;
         try
         {
-            entries.emplace(id, Entry{native, listener});
+            entries.emplace(id, Entry{native, listener, transport});
             if (publicIDs.emplace(native, id).second) return id;
         }
         catch (...)
@@ -87,6 +99,12 @@ public:
     {
         auto id = publicIDs.find(native);
         return id == publicIDs.end() ? InvalidHandle : id->second;
+    }
+    // The transport the handle was added with, or NoTransport for an unknown handle.
+    uint32_t Transport(uint32_t id) const
+    {
+        auto entry = entries.find(id);
+        return entry == entries.end() ? NoTransport : entry->second.transport;
     }
     void Remove(uint32_t id)
     {
@@ -113,6 +131,7 @@ private:
     {
         uint32_t native;
         uint32_t listener;
+        uint32_t transport;
     };
     std::unordered_map<uint32_t, Entry>    entries;
     std::unordered_map<uint32_t, uint32_t> publicIDs;
@@ -138,6 +157,8 @@ struct Session
     std::unordered_map<SteamBridgeSNSLease, SteamNetworkingMessage_t*> leases;
     SteamBridgeSNSCallback                                             callback{};
     void*                                                              callbackUser{};
+    SteamBridgeSNSRelayNetworkCallback                                 relayCallback{};
+    void*                                                              relayCallbackUser{};
     // SB_SNS_CAP_* bits the host session provides outside SteamNetworkingSockets.
     uint64_t hostCapabilities{};
 } sessions[2];
@@ -174,16 +195,23 @@ ISteamNetworkingUtils* AnyUtils()
 template <class F> SteamBridgeStatus WithConnection(SteamBridgeSNSConnectionHandle connection, F fn) { return WithHandle(&Session::connections, connection, fn); }
 template <class F> SteamBridgeStatus WithListener(SteamBridgeSNSListenSocketHandle listener, F fn) { return WithHandle(&Session::listeners, listener, fn); }
 template <class F> SteamBridgeStatus WithPollGroup(SteamBridgeSNSPollGroupHandle group, F fn) { return WithHandle(&Session::pollGroups, group, fn); }
+// Runs fn on a session that has its own networking utilities; SB_UNAVAILABLE for one without.
+template <class F> SteamBridgeStatus WithUtilsSession(uint32_t gameServer, F fn)
+{
+    return WithSession(gameServer, [&](Session& session) -> SteamBridgeStatus { return session.utils ? fn(session) : SB_UNAVAILABLE; });
+}
+bool IsVirtualPort(int32_t port) { return port >= 0 && port <= SB_SNS_MAX_VIRTUAL_PORT; }
 
-// The SB_SNS_CAP_* bits a running session supports. P2P and SDR are not implemented, so their
-// bits stay clear.
+// The SB_SNS_CAP_* bits a running session supports.
 uint64_t CapabilityBits(const Session& session)
 {
-    uint64_t capabilities = SB_SNS_CAP_IP_LISTEN | SB_SNS_CAP_IPV6 | SB_SNS_CAP_REAL_TIME_STATUS | SB_SNS_CAP_TRANSPORT_AUTHENTICATION | session.hostCapabilities;
+    uint64_t capabilities = SB_SNS_CAP_IP_LISTEN | SB_SNS_CAP_IPV6 | SB_SNS_CAP_REAL_TIME_STATUS | SB_SNS_CAP_TRANSPORT_AUTHENTICATION | SB_SNS_CAP_P2P | session.hostCapabilities;
     // Only the client connects out.
     if (RoleOf(session) == ClientRole) capabilities |= SB_SNS_CAP_IP_CONNECT;
     // The fake packet settings are global and go through whichever session has the utilities.
     if (AnyUtils()) capabilities |= SB_SNS_CAP_FAKE_NETWORK;
+    // The relay network functions use the session's own utilities.
+    if (session.utils) capabilities |= SB_SNS_CAP_SDR;
     return capabilities;
 }
 
@@ -195,6 +223,27 @@ SteamBridgeStatus ReadAuthenticationStatus(Session& session, SteamBridgeSNSAuthe
     SteamNetAuthenticationStatus_t details{};
     status.availability = session.sockets->GetAuthenticationStatus(&details);
     std::memcpy(status.debug, details.m_debugMsg, strnlen(details.m_debugMsg, sizeof(status.debug) - 1));
+    return status.availability < 0 ? SB_FAILED : SB_OK;
+}
+// Copies Steam's relay network status; the diagnostics stay NUL-terminated even when Steam fills
+// its whole buffer.
+SteamBridgeSNSRelayNetworkStatus ToPublic(const SteamRelayNetworkStatus_t& native)
+{
+    SteamBridgeSNSRelayNetworkStatus status{};
+    status.availability              = native.m_eAvail;
+    status.networkConfig             = native.m_eAvailNetworkConfig;
+    status.anyRelay                  = native.m_eAvailAnyRelay;
+    status.pingMeasurementInProgress = native.m_bPingMeasurementInProgress != 0;
+    std::memcpy(status.debug, native.m_debugMsg, strnlen(native.m_debugMsg, sizeof(status.debug) - 1));
+    return status;
+}
+// Reads the relay network status through the session's utilities. A negative availability is a
+// problem Steam reports: SB_FAILED.
+SteamBridgeStatus ReadRelayNetworkStatus(Session& session, SteamBridgeSNSRelayNetworkStatus& status)
+{
+    SteamRelayNetworkStatus_t details{};
+    session.utils->GetRelayNetworkStatus(&details);
+    status = ToPublic(details);
     return status.availability < 0 ? SB_FAILED : SB_OK;
 }
 
@@ -221,6 +270,19 @@ SteamBridgeSNSConnectionInfo ToPublic(const Session& session, const SteamNetConn
     info.peer         = ToPublic(native.m_addrRemote);
     // info is zeroed, so the copy stays NUL-terminated.
     std::memcpy(info.debug, native.m_szEndDebug, strnlen(native.m_szEndDebug, sizeof(info.debug) - 1));
+    return info;
+}
+// The route of a connection added with transport. Steam knows the path only once connected, and
+// marks a relayed path, whether through SDR or TURN, with the Relayed flag.
+SteamBridgeSNSRouteInfo ToRouteInfo(uint32_t transport, const SteamNetConnectionInfo_t& native)
+{
+    SteamBridgeSNSRouteInfo info{};
+    info.transport = transport;
+    info.flags     = native.m_nFlags;
+    info.relayPOP  = native.m_idPOPRelay;
+    info.remotePOP = native.m_idPOPRemote;
+    if (native.m_eState == k_ESteamNetworkingConnectionState_Connected)
+        info.route = (native.m_nFlags & k_nSteamNetworkConnectionInfoFlags_Relayed) ? SB_SNS_ROUTE_RELAYED : SB_SNS_ROUTE_DIRECT;
     return info;
 }
 
@@ -320,7 +382,7 @@ SteamBridgeSNSConnectionHandle AdoptIncomingConnection(Session& session, const S
     if (!listener || !arriving) return InvalidHandle;
     SteamNetConnectionInfo_t current{};
     if (!session.sockets->GetConnectionInfo(change.m_hConn, &current)) return InvalidHandle;
-    const SteamBridgeSNSConnectionHandle connection = session.callback ? session.connections.Add(change.m_hConn, listener) : InvalidHandle;
+    const SteamBridgeSNSConnectionHandle connection = session.callback ? session.connections.Add(change.m_hConn, session.listeners.Transport(listener), listener) : InvalidHandle;
     if (!connection) CloseUnowned(session, change.m_hConn);
     return connection;
 }
@@ -429,6 +491,20 @@ void sns::OnConnectionStatusChanged(bool gameServer, const SteamNetConnectionSta
     catch (...)
     {}
 }
+void sns::OnRelayNetworkStatusChanged(bool gameServer, const SteamRelayNetworkStatus_t& status)
+{
+    Session& session = sessions[gameServer];
+    if (!session.sockets || !session.relayCallback) return;
+    SteamBridgeSNSRelayNetworkEvent event{};
+    event.gameServer = gameServer;
+    event.status     = ToPublic(status);
+    try
+    {
+        session.relayCallback(session.relayCallbackUser, &event);
+    }
+    catch (...)
+    {}
+}
 
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetCallback(uint32_t gameServer, SteamBridgeSNSCallback callback, void* user)
 {
@@ -447,7 +523,20 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCreateListenSocketIP(uint32_t 
     if (!address) return SB_INVALID_ARGUMENT;
     return WithSession(gameServer, [&](Session& session) {
         const HSteamListenSocket native = session.sockets->CreateListenSocketIP(ToNative(*address), 0, nullptr);
-        *listenSocket                   = session.listeners.Add(native);
+        *listenSocket                   = session.listeners.Add(native, SB_SNS_TRANSPORT_IP);
+        if (native && !*listenSocket) session.sockets->CloseListenSocket(native);
+        return *listenSocket ? SB_OK : SB_FAILED;
+    });
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCreateListenSocketP2P(uint32_t gameServer, int32_t virtualPort, SteamBridgeSNSListenSocketHandle* listenSocket)
+{
+    if (!listenSocket) return SB_INVALID_ARGUMENT;
+    *listenSocket = InvalidHandle;
+    if (!IsVirtualPort(virtualPort)) return SB_INVALID_ARGUMENT;
+    return WithSession(gameServer, [&](Session& session) {
+        const HSteamListenSocket native = session.sockets->CreateListenSocketP2P(virtualPort, 0, nullptr);
+        *listenSocket                   = session.listeners.Add(native, SB_SNS_TRANSPORT_P2P);
         if (native && !*listenSocket) session.sockets->CloseListenSocket(native);
         return *listenSocket ? SB_OK : SB_FAILED;
     });
@@ -513,7 +602,22 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSConnectByIPAddress(uint32_t ga
     if (!address || gameServer != ClientRole) return SB_INVALID_ARGUMENT;
     return WithSession(gameServer, [&](Session& session) {
         const HSteamNetConnection native = session.sockets->ConnectByIPAddress(ToNative(*address), 0, nullptr);
-        *connection                      = session.connections.Add(native);
+        *connection                      = session.connections.Add(native, SB_SNS_TRANSPORT_IP);
+        if (native && !*connection) CloseUnowned(session, native);
+        return *connection ? SB_OK : SB_FAILED;
+    });
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSConnectP2P(uint32_t gameServer, uint64_t remoteSteamID, int32_t virtualPort, SteamBridgeSNSConnectionHandle* connection)
+{
+    if (!connection) return SB_INVALID_ARGUMENT;
+    *connection = InvalidHandle;
+    if (gameServer != ClientRole || !IsVirtualPort(virtualPort) || !CSteamID(uint64(remoteSteamID)).IsValid()) return SB_INVALID_ARGUMENT;
+    return WithSession(gameServer, [&](Session& session) {
+        SteamNetworkingIdentity remote{};
+        remote.SetSteamID64(remoteSteamID);
+        const HSteamNetConnection native = session.sockets->ConnectP2P(remote, virtualPort, 0, nullptr);
+        *connection                      = session.connections.Add(native, SB_SNS_TRANSPORT_P2P);
         if (native && !*connection) CloseUnowned(session, native);
         return *connection ? SB_OK : SB_FAILED;
     });
@@ -543,6 +647,18 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionInfo(SteamBridgeS
         SteamNetConnectionInfo_t snapshot{};
         if (!session.sockets->GetConnectionInfo(native, &snapshot)) return SB_FAILED;
         *info = ToPublic(session, snapshot);
+        return SB_OK;
+    });
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionRouteInfo(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSRouteInfo* info)
+{
+    if (!info) return SB_INVALID_ARGUMENT;
+    *info = {};
+    return WithConnection(connection, [&](Session& session, uint32_t native) {
+        SteamNetConnectionInfo_t snapshot{};
+        if (!session.sockets->GetConnectionInfo(native, &snapshot)) return SB_FAILED;
+        *info = ToRouteInfo(session.connections.Transport(connection), snapshot);
         return SB_OK;
     });
 }
@@ -732,8 +848,8 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSCreateSocketPair(uint32_t game
     return WithSession(gameServer, [&](Session& session) {
         HSteamNetConnection nativeFirst{}, nativeSecond{};
         if (!session.sockets->CreateSocketPair(&nativeFirst, &nativeSecond, false, nullptr, nullptr)) return SB_FAILED;
-        *first  = session.connections.Add(nativeFirst);
-        *second = session.connections.Add(nativeSecond);
+        *first  = session.connections.Add(nativeFirst, SB_SNS_TRANSPORT_SOCKET_PAIR);
+        *second = session.connections.Add(nativeSecond, SB_SNS_TRANSPORT_SOCKET_PAIR);
         if (*first && *second) return SB_OK;
         CloseUnowned(session, nativeFirst);
         CloseUnowned(session, nativeSecond);
@@ -770,4 +886,30 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetAuthenticationStatus(uint32
     if (!status) return SB_INVALID_ARGUMENT;
     *status = {};
     return WithSession(gameServer, [&](Session& session) { return ReadAuthenticationStatus(session, *status); });
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSInitRelayNetworkAccess(uint32_t gameServer, SteamBridgeSNSRelayNetworkStatus* status)
+{
+    if (!status) return SB_INVALID_ARGUMENT;
+    *status = {};
+    return WithUtilsSession(gameServer, [&](Session& session) {
+        session.utils->InitRelayNetworkAccess();
+        return ReadRelayNetworkStatus(session, *status);
+    });
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetRelayNetworkStatus(uint32_t gameServer, SteamBridgeSNSRelayNetworkStatus* status)
+{
+    if (!status) return SB_INVALID_ARGUMENT;
+    *status = {};
+    return WithUtilsSession(gameServer, [&](Session& session) { return ReadRelayNetworkStatus(session, *status); });
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetRelayNetworkCallback(uint32_t gameServer, SteamBridgeSNSRelayNetworkCallback callback, void* user)
+{
+    return WithUtilsSession(gameServer, [&](Session& session) {
+        session.relayCallback     = callback;
+        session.relayCallbackUser = user;
+        return SB_OK;
+    });
 }

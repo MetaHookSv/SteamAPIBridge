@@ -171,12 +171,20 @@ struct HostCallback final : CCallbackBase
     void Run(void* payload) override
     {
         if (!payload && m_iCallback != NewUrlLaunchParameters_t::k_iCallback) return;
-        if (m_iCallback == SteamNetConnectionStatusChangedCallback_t::k_iCallback)
+        if (m_iCallback == SteamNetConnectionStatusChangedCallback_t::k_iCallback || m_iCallback == SteamRelayNetworkStatus_t::k_iCallback)
         {
-            // A session whose shutdown is pending no longer adopts or reports connections.
+            // A session whose shutdown is pending no longer adopts or reports anything.
             const bool gameServer   = (m_nCallbackFlags & k_ECallbackFlagsGameServer) != 0;
             const bool shuttingDown = host.pendingHostShutdown || (gameServer && host.pendingServerShutdown);
-            if (!shuttingDown) sns::OnConnectionStatusChanged(gameServer, *static_cast<SteamNetConnectionStatusChangedCallback_t*>(payload));
+            if (shuttingDown) return;
+            if (m_iCallback == SteamRelayNetworkStatus_t::k_iCallback)
+            {
+                sns::OnRelayNetworkStatusChanged(gameServer, *static_cast<SteamRelayNetworkStatus_t*>(payload));
+            }
+            else
+            {
+                sns::OnConnectionStatusChanged(gameServer, *static_cast<SteamNetConnectionStatusChangedCallback_t*>(payload));
+            }
             return;
         }
         if (m_nCallbackFlags & k_ECallbackFlagsGameServer) RunServer(payload);
@@ -582,6 +590,7 @@ SteamBridgeStatus SteamBridge_HostInit(const char* runtimePath, uint32_t initial
             Register<PersonaStateChange_t>(host.clientCallbacks, false);
             Register<GetAuthSessionTicketResponse_t>(host.clientCallbacks, false);
             Register<SteamNetConnectionStatusChangedCallback_t>(host.clientCallbacks, false);
+            Register<SteamRelayNetworkStatus_t>(host.clientCallbacks, false);
             // Session tickets need ISteamUser.
             const uint64_t hostCapabilities = host.user ? uint64_t(SB_SNS_CAP_SESSION_TICKET) : 0;
             sns::StartSession(false, host.sockets, host.utils, hostCapabilities);
@@ -838,6 +847,7 @@ SteamBridgeStatus SteamBridge_ServerInit(uint32_t serverIP, uint16_t gamePort, u
         Register<SteamNetworkingFakeIPResult_t>(host.serverCallbacks, true);
         Register<ValidateAuthTicketResponse_t>(host.serverCallbacks, true);
         Register<SteamNetConnectionStatusChangedCallback_t>(host.serverCallbacks, true);
+        Register<SteamRelayNetworkStatus_t>(host.serverCallbacks, true);
     }
     catch (...)
     {
