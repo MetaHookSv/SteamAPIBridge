@@ -1452,6 +1452,14 @@ SteamBridgeStatus SteamBridge_FriendsGetAvatar(uint64_t steamID, uint32_t size, 
     }
     return SB_OK;
 }
+SteamBridgeStatus SteamBridge_FriendsRequestUserInformation(uint64_t steamID, uint32_t requireNameOnly, uint32_t* pending)
+{
+    if (!pending) return SB_INVALID_ARGUMENT;
+    *pending = 0;
+    if (!host.friends) return SB_UNAVAILABLE;
+    *pending = host.friends->RequestUserInformation(CSteamID(uint64(steamID)), requireNameOnly != 0);
+    return SB_OK;
+}
 
 SteamBridgeStatus SteamBridge_UtilsGetImageSize(SteamBridgeImageId image, uint32_t* width, uint32_t* height)
 {

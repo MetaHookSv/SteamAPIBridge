@@ -90,7 +90,8 @@ only uses the game server functions.
   `gameserveritem_t`. A request released, or a query cancelled, from a callback answers no
   more at once, and Steam releases or cancels it after the dispatcher returns. Client
   shutdown releases and cancels the rest. Favorites and history (MatchMaking009): count,
-  add and remove. Friends018: a user's persona name, game, relationship and avatar image handles;
+  add and remove. Friends018: a user's persona name, game, relationship and avatar image handles,
+  and requests to download a user's name and avatar;
   Utils011: the size and RGBA pixels of those images; Apps009: VAC ban status.
 * Events: ClientGameServerDeny, GameServerChangeRequested, GameOverlayActivated,
   NewUrlLaunchParameters, GameRichPresenceJoinRequested and GetAuthSessionTicketResponse
