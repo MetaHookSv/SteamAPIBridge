@@ -374,6 +374,8 @@ public:
     // The friend's small avatar is image 7, the medium one is still loading and there is no large one.
     int GetSmallFriendAvatar(CSteamID id) override { return id.ConvertToUint64() == 76561198000000005 ? 7 : 0; }
     int GetMediumFriendAvatar(CSteamID id) override { return id.ConvertToUint64() == 76561198000000005 ? -1 : 0; }
+    // Steam is still downloading the friend's avatar, but has the name.
+    bool RequestUserInformation(CSteamID id, bool requireNameOnly) override { return id.ConvertToUint64() == 76561198000000005 && !requireNameOnly; }
 } friends;
 
 // Image 7 is 2x1 pixels.

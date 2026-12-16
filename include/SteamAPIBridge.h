@@ -855,6 +855,9 @@ extern "C"
     // The image of the user's avatar, as Steam returns it. Read it with SteamBridge_UtilsGetImageSize and
     // SteamBridge_UtilsGetImageRGBA.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_FriendsGetAvatar(uint64_t steamID, uint32_t size, SteamBridgeImageId* image);
+    // Asks Steam to download the user's persona name and, unless requireNameOnly, avatar. pending is
+    // nonzero while Steam downloads them; SB_MATCHMAKING_PERSONA_CHANGE reports the arrival.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_FriendsRequestUserInformation(uint64_t steamID, uint32_t requireNameOnly, uint32_t* pending);
 
     // Images (ISteamUtils). SB_FAILED: no such image, or rgba holds less than 4 * width * height bytes.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_UtilsGetImageSize(SteamBridgeImageId image, uint32_t* width, uint32_t* height);
