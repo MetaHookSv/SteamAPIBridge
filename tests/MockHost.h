@@ -80,7 +80,12 @@ struct MockHostForwardedData
     uint64_t p2pRemoteSteamID;
     int      relayInits;
     float    relayMaxAge;
+    // The priority and weight of the last lane in the latest ConfigureConnectionLanes.
+    int snsLastPriority, snsLastWeight;
 };
+// The connection-wide queue time GetConnectionRealTimeStatus reports, in microseconds. Lane i
+// reports MockQueueTime + i.
+constexpr int64_t MockQueueTime = INT64_C(5000000000);
 // The SteamIDs of the fixture's client and game server.
 constexpr uint64_t MockClientSteamID     = 76561198000000001;
 constexpr uint64_t MockGameServerSteamID = 90000000000000042;
