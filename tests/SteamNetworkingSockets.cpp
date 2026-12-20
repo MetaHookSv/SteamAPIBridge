@@ -1007,9 +1007,6 @@ void CheckSendOnLaneFailures(const Fixture& f, const Scenario& s)
     assert(0 == result && 0 == number);
     assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSendMessageOnLane(s.out, 2, payload, sizeof(payload), flags, &result, &number));
     assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSendMessageOnLane(s.out, 1, nullptr, 1, flags, &result, &number));
-    // An oversized payload fails as Steam fails it on lane zero.
-    assert(SB_FAILED == SteamBridge_SNSSendMessageOnLane(s.out, 1, payload, k_cbMaxSteamNetworkingSocketsMessageSizeSend + 1, flags, &result, &number));
-    assert(k_EResultLimitExceeded == result && 0 == number);
     // Nothing reaches Steam when allocation fails, so there is no send result.
     f.allocateFails(1);
     assert(SB_FAILED == SteamBridge_SNSSendMessageOnLane(s.out, 1, payload, sizeof(payload), flags, &result, &number));
@@ -1074,6 +1071,26 @@ void ExchangeOnLanes(const Fixture& f, const Scenario& s)
     assert(SB_OK == SteamBridge_SNSReleaseMessages(&messages[0].lease, 1));
 }
 
+// A payload one byte over the limit can never fit, even with an empty send queue.
+void CheckLaneMessageSize(const Scenario& s)
+{
+    constexpr uint32_t      limit = k_cbMaxSteamNetworkingSocketsMessageSizeSend;
+    constexpr int           flags = k_nSteamNetworkingSend_ReliableNoNagle;
+    const std::vector<char> payload(limit + 1, 'x');
+    int32_t                 result = -1;
+    int64_t                 number = -1;
+    assert(SB_FAILED == SteamBridge_SNSSendMessageOnLane(s.out, 1, payload.data(), limit + 1, flags, &result, &number));
+    assert(k_EResultInvalidParam == result && 0 == number);
+    assert(SB_OK == SteamBridge_SNSSendMessageOnLane(s.out, 1, payload.data(), limit, flags, &result, &number));
+    assert(k_EResultOK == result && number > 0);
+    SteamBridgeSNSMessage message{};
+    int32_t               count{};
+    assert(SB_OK == SteamBridge_SNSReceiveMessagesOnPollGroup(s.group, &message, 1, &count));
+    assert(1 == count && s.in == message.connection && 1 == message.lane && number == message.messageNumber);
+    assert(limit == message.bytes && 0 == std::memcmp(payload.data(), message.data, limit));
+    assert(SB_OK == SteamBridge_SNSReleaseMessages(&message.lease, 1));
+}
+
 void CheckLaneStatus(const Scenario& s)
 {
     SteamBridgeSNSRealTimeStatus status{};
@@ -1112,6 +1129,7 @@ void RunLanes(const Fixture& f, const char* runtime, const SteamBridgeSNSAddress
     CheckLaneConfig(f, s);
     CheckSendOnLaneFailures(f, s);
     ExchangeOnLanes(f, s);
+    CheckLaneMessageSize(s);
     CheckLaneStatus(s);
     CheckClosedConnectionLanes(s);
     SteamBridge_HostShutdown();

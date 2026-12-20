@@ -528,10 +528,10 @@ extern "C"
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSConfigureConnectionLanes(SteamBridgeSNSConnectionHandle connection, int32_t laneCount, const int32_t* priorities, const uint16_t* weights);
     // Pass Steam send flags unchanged. An SDK rejection returns SB_FAILED and its numeric EResult.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSendMessageToConnection(SteamBridgeSNSConnectionHandle connection, const void* data, uint32_t bytes, int32_t flags, int32_t* result, int64_t* messageNumber);
-    // Copies the payload to an outbound lane; lane is below the configured lane count. The result
-    // and messageNumber follow SteamBridge_SNSSendMessageToConnection, which always uses lane zero.
-    // Lane zero is forwarded to that function and so works without SB_SNS_CAP_LANES; other lanes
-    // return SB_UNAVAILABLE without it.
+    // Copies the payload to a configured outbound lane. Lane zero forwards to
+    // SteamBridge_SNSSendMessageToConnection and works without SB_SNS_CAP_LANES.
+    // Other lanes require SB_SNS_CAP_LANES and reject oversized messages with
+    // SB_FAILED and k_EResultInvalidParam. Only read messageNumber on success.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSendMessageOnLane(SteamBridgeSNSConnectionHandle connection, uint32_t lane, const void* data, uint32_t bytes, int32_t flags, int32_t* result, int64_t* messageNumber);
     // Receives up to capacity descriptors. Only the reliable bit is preserved in flags.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSReceiveMessagesOnConnection(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSMessage* messages, int32_t capacity, int32_t* count);

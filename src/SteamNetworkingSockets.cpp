@@ -434,8 +434,8 @@ bool LeaseMessage(Session& session, SteamNetworkingMessage_t* message, SteamBrid
 // or not the send succeeds. number is written only on success.
 EResult SendCopyOnLane(Session& session, uint32_t native, uint16 lane, const void* data, uint32_t bytes, int32_t flags, int64& number)
 {
-    // AllocateMessage takes an int. Steam rejects a larger message on lane zero with the same result.
-    if (bytes > k_cbMaxSteamNetworkingSocketsMessageSizeSend) return k_EResultLimitExceeded;
+    // Reject oversized payloads before allocation. LimitExceeded signals send queue pressure.
+    if (bytes > k_cbMaxSteamNetworkingSocketsMessageSizeSend) return k_EResultInvalidParam;
     auto* message = session.utils->AllocateMessage(int(bytes));
     // Nothing reached Steam, so there is no send result.
     if (!message) return k_EResultNone;

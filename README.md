@@ -245,9 +245,10 @@ Positive weights divide bandwidth within one priority. NULL gives all lanes the 
 priority or weight. Scheduling applies only to outgoing traffic.
 
 `SNSSendMessageOnLane` takes a zero-based lane index and copies the caller's bytes
-before returning. Its result and message number follow `SNSSendMessageToConnection`.
-Allocation failure returns `SB_FAILED` with both outputs zero. A payload over Steam's send
-limit returns `SB_FAILED` with LimitExceeded, as on lane zero. Received descriptors
+before returning. Lane zero forwards to `SNSSendMessageToConnection`. On other lanes,
+a payload over Steam's message size limit returns `SB_FAILED` with `k_EResultInvalidParam`
+before allocation. A full send queue can return `SB_FAILED` with `k_EResultLimitExceeded`.
+Allocation failure returns `SB_FAILED` with both outputs zero. Received descriptors
 report the incoming `lane` in the former reserved field. Message numbers are local
 to each lane. Only reliable messages on the same lane have ordered delivery.
 `SNSGetConnectionRealTimeStatusWithLanes` reads connection totals and the requested
