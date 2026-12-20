@@ -20,18 +20,21 @@ using SetDetailsFn = void(S_CALLTYPE*)(const char*, const char*, int);
 using AnswerFn     = void(S_CALLTYPE*)(int, int);
 namespace mock
 {
-SetIntFn                     failInit, voiceResult, setAuthTicket, setBeginAuthSession;
-StatFn                       stat;
-ForwardedFn                  getForwarded;
-QueueFn                      queue;
-QueueFakeFn                  queueFake;
-SetFakeIPFn                  setFakeIP;
-EmitDebugFn                  emitDebug;
-SetAppsFn                    setApps;
-SetTextFn                    setLaunchCommandLine;
-SetIntFn                     setFriends, pingAnswer, playersAnswer;
-SetDetailsFn                 setServerDetails;
-AnswerFn                     listAnswer;
+SetIntFn     failInit, voiceResult, setAuthTicket, setBeginAuthSession;
+StatFn       stat;
+ForwardedFn  getForwarded;
+QueueFn      queue;
+QueueFakeFn  queueFake;
+SetFakeIPFn  setFakeIP;
+EmitDebugFn  emitDebug;
+SetAppsFn    setApps;
+SetTextFn    setLaunchCommandLine;
+SetIntFn     setFriends, pingAnswer, playersAnswer;
+SetDetailsFn setServerDetails;
+AnswerFn     listAnswer;
+
+// getForwarded matches the MockHostForwarded export, which returns const void*. Resolving it with a
+// typed return would be an indirect call through an incompatible function type, which UBSan reports.
 const MockHostForwardedData* forwarded()
 {
     return static_cast<const MockHostForwardedData*>(getForwarded());

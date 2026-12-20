@@ -33,6 +33,8 @@ struct Fixture
     SetRouteFn          setRoute;
     SetRelayNetworkFn   setRelayNetwork;
 
+    // getForwarded matches the MockHostForwarded export, which returns const void*. Resolving it with a
+    // typed return would be an indirect call through an incompatible function type, which UBSan reports.
     const MockHostForwardedData* forwarded() const
     {
         return static_cast<const MockHostForwardedData*>(getForwarded());
