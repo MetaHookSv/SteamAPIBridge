@@ -233,7 +233,8 @@ connection stays connected, and Steam reports no event for it, so poll the route
 `SB_OK`, the numeric Steam EResult and the assigned message number. On SDK rejection
 it returns `SB_FAILED` and the original EResult (for example, LimitExceeded).
 `SNSGetConnectionRealTimeStatus` reports connection-wide quality, ping, send rate,
-pending and unacknowledged bytes, and queue time in microseconds for a single lane.
+pending and unacknowledged bytes, and queue time in microseconds, which is meaningful
+only with a single lane.
 
 Each connection starts with one outbound lane. When the session reports
 `SB_SNS_CAP_LANES`, use `SNSConfigureConnectionLanes` on each sending endpoint.
@@ -245,7 +246,8 @@ priority or weight. Scheduling applies only to outgoing traffic.
 
 `SNSSendMessageOnLane` takes a zero-based lane index and copies the caller's bytes
 before returning. Its result and message number follow `SNSSendMessageToConnection`.
-Allocation failure returns `SB_FAILED` with both outputs zero. Received descriptors
+Allocation failure returns `SB_FAILED` with both outputs zero. A payload over Steam's send
+limit returns `SB_FAILED` with LimitExceeded, as on lane zero. Received descriptors
 report the incoming `lane` in the former reserved field. Message numbers are local
 to each lane. Only reliable messages on the same lane have ordered delivery.
 `SNSGetConnectionRealTimeStatusWithLanes` reads connection totals and the requested

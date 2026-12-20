@@ -454,7 +454,7 @@ extern "C"
         int32_t pendingReliable;
         int32_t sentUnackedReliable;
     } SteamBridgeSNSRealTimeStatus;
-    // One outbound lane in the same snapshot as SteamBridgeSNSRealTimeStatus.
+    // Status of one outbound lane, captured together with SteamBridgeSNSRealTimeStatus.
     typedef struct SteamBridgeSNSLaneStatus
     {
         int64_t  queueTime; // Microseconds.
@@ -480,7 +480,7 @@ extern "C"
         int32_t                        flags; // Only k_nSteamNetworkingSend_Reliable is set.
         union
         {
-            uint32_t lane;     // Incoming lane index, zero on a default connection.
+            uint32_t lane;     // Incoming lane index, zero unless the sender configured more lanes.
             uint32_t reserved; // Previous name of this field.
         };
     } SteamBridgeSNSMessage;
@@ -516,18 +516,22 @@ extern "C"
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionInfo(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSConnectionInfo* info);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetConnectionUserData(SteamBridgeSNSConnectionHandle connection, int64_t userData);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionUserData(SteamBridgeSNSConnectionHandle connection, int64_t* userData);
+    // The most lanes Steam accepts on one connection. The Steamworks headers do not publish the
+    // limit; it is STEAMNETWORKINGSOCKETS_MAX_LANES in Valve's GameNetworkingSockets.
     enum
     {
         SB_SNS_MAX_LANES = 255
     };
-    // Configure 1..SB_SNS_MAX_LANES outbound lanes. The count starts at one and cannot decrease.
+    // Configures 1 to SB_SNS_MAX_LANES outbound lanes. The count starts at one and cannot decrease.
     // Each array has laneCount entries or is NULL for equal priorities or weights. Lower priority
     // numbers send first. Positive weights share bandwidth among lanes of the same priority.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSConfigureConnectionLanes(SteamBridgeSNSConnectionHandle connection, int32_t laneCount, const int32_t* priorities, const uint16_t* weights);
     // Pass Steam send flags unchanged. An SDK rejection returns SB_FAILED and its numeric EResult.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSendMessageToConnection(SteamBridgeSNSConnectionHandle connection, const void* data, uint32_t bytes, int32_t flags, int32_t* result, int64_t* messageNumber);
-    // Copies the payload to a configured outbound lane. Same result and messageNumber contract
-    // as SNSSendMessageToConnection, which always uses lane zero.
+    // Copies the payload to an outbound lane; lane is below the configured lane count. The result
+    // and messageNumber follow SteamBridge_SNSSendMessageToConnection, which always uses lane zero.
+    // Lane zero is forwarded to that function and so works without SB_SNS_CAP_LANES; other lanes
+    // return SB_UNAVAILABLE without it.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSendMessageOnLane(SteamBridgeSNSConnectionHandle connection, uint32_t lane, const void* data, uint32_t bytes, int32_t flags, int32_t* result, int64_t* messageNumber);
     // Receives up to capacity descriptors. Only the reliable bit is preserved in flags.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSReceiveMessagesOnConnection(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSMessage* messages, int32_t capacity, int32_t* count);
@@ -536,8 +540,8 @@ extern "C"
     // a lease again is harmless, including after its session shut down.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSReleaseMessages(const SteamBridgeSNSLease* leases, int32_t count);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionRealTimeStatus(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSRealTimeStatus* status);
-    // Fetch connection totals and the first laneCount outbound lanes in a single call.
-    // laneCount can be zero (lanes may be NULL) up to the number configured.
+    // Reads the connection totals and the first laneCount outbound lanes in one snapshot.
+    // laneCount ranges from zero to the configured lane count; lanes may be NULL when it is zero.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionRealTimeStatusWithLanes(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSRealTimeStatus* status, int32_t laneCount, SteamBridgeSNSLaneStatus* lanes);
     // Only the SB_SNS_CONFIG_* keys are accepted.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetConnectionConfigValue(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSConfigKey key, int32_t value);

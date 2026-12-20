@@ -502,7 +502,9 @@ class NetworkingSockets;
 extern NetworkingSockets clientSockets, serverSockets;
 int                      snsMessages{};
 EResult                  snsSendResult = k_EResultOK;
-FakeMessage*             AllocateSNSMessage(int bytes)
+bool                     snsAllocateFails{};
+
+FakeMessage* AllocateSNSMessage(int bytes)
 {
     auto* message = new FakeMessage;
     ++snsMessages;
@@ -817,7 +819,7 @@ public:
             lane[i].m_cbPendingUnreliable   = 1 + i;
             lane[i].m_cbPendingReliable     = 2 + i;
             lane[i].m_cbSentUnackedReliable = 3 + i;
-            lane[i].m_usecQueueTime         = INT64_C(5000000000) + i;
+            lane[i].m_usecQueueTime         = MockQueueTime + i;
         }
         rt->m_eState                    = connections.at(id).info.m_eState;
         rt->m_nPing                     = 17;
@@ -827,10 +829,11 @@ public:
         rt->m_cbPendingUnreliable       = 3;
         rt->m_cbPendingReliable         = 5;
         rt->m_cbSentUnackedReliable     = 7;
-        rt->m_usecQueueTime             = INT64_C(5000000000);
+        rt->m_usecQueueTime             = MockQueueTime;
         return k_EResultOK;
     }
-    EResult Deliver(HSteamNetConnection id, FakeMessage* m, int64* number)
+    // Queues m on the peer of connection id and numbers it on its lane. The caller still owns m on failure.
+    EResult EnqueueToPeer(HSteamNetConnection id, FakeMessage* m, int64* number)
     {
         forwarded.snsFlags = m->m_nFlags;
         if (snsSendResult != k_EResultOK) return snsSendResult;
@@ -847,7 +850,7 @@ public:
         auto* m     = AllocateSNSMessage(int(bytes));
         m->m_nFlags = flags;
         if (bytes) std::memcpy(m->m_pData, data, bytes);
-        const auto result = Deliver(id, m, number);
+        const auto result = EnqueueToPeer(id, m, number);
         if (result != k_EResultOK) m->Release();
         return result;
     }
@@ -857,7 +860,7 @@ public:
         {
             auto*      m = static_cast<FakeMessage*>(batch[i]);
             int64      number{};
-            const auto result = Deliver(m->m_conn, m, &number);
+            const auto result = EnqueueToPeer(m->m_conn, m, &number);
             if (numbers) numbers[i] = result == k_EResultOK ? number : -int64(result);
             if (result != k_EResultOK && deleteFailed) m->Release();
             if (result == k_EResultOK && !deleteFailed) batch[i] = nullptr;
@@ -957,12 +960,10 @@ class NetworkingUtils final : public StubNetworkingUtils
 {
 public:
     explicit NetworkingUtils(NetworkingSockets& owner) : sockets(owner) {}
-    NetworkingSockets&        sockets;
-    SteamNetworkingMessage_t* AllocateMessage(int bytes) override
-    {
-        // The test can fail allocation before SendMessages has a result to return.
-        return snsSendResult == k_EResultNone ? nullptr : AllocateSNSMessage(bytes);
-    }
+    NetworkingSockets& sockets;
+
+    SteamNetworkingMessage_t* AllocateMessage(int bytes) override { return snsAllocateFails ? nullptr : AllocateSNSMessage(bytes); }
+
     bool SetConfigValue(ESteamNetworkingConfigValue key, ESteamNetworkingConfigScope scope, intptr_t object, ESteamNetworkingConfigDataType type, const void* value) override
     {
         if (scope == k_ESteamNetworkingConfig_Global)
@@ -1180,6 +1181,8 @@ extern "C"
 
     // Fixture control.
     S_API void S_CALLTYPE MockHostSetSNSSendResult(int result) { snsSendResult = EResult(result); }
+    // Whether SteamNetworkingUtils::AllocateMessage returns NULL.
+    S_API void S_CALLTYPE MockHostSetSNSAllocateFails(int fails) { snsAllocateFails = fails != 0; }
     // Whether the next initialization of the client (gameServer 0) or the game server (1) gets its
     // SteamNetworkingSockets and SteamNetworkingUtils.
     S_API void S_CALLTYPE MockHostSetSNSInterfaces(int gameServer, int sockets, int utils)
