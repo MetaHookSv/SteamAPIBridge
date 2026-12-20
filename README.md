@@ -229,11 +229,28 @@ itself keep addresses private: depending on Steam's ICE settings
 may share their addresses while they negotiate the path. The path can change while a
 connection stays connected, and Steam reports no event for it, so poll the route.
 
-`SNSSendMessageToConnection` forwards the Steam send flags. On success it returns
+`SNSSendMessageToConnection` uses lane zero and forwards the Steam send flags. On success it returns
 `SB_OK`, the numeric Steam EResult and the assigned message number. On SDK rejection
 it returns `SB_FAILED` and the original EResult (for example, LimitExceeded).
 `SNSGetConnectionRealTimeStatus` reports connection-wide quality, ping, send rate,
-pending and unacknowledged bytes, and queue time in microseconds.
+pending and unacknowledged bytes, and queue time in microseconds for a single lane.
+
+Each connection starts with one outbound lane. When the session reports
+`SB_SNS_CAP_LANES`, use `SNSConfigureConnectionLanes` on each sending endpoint.
+The lane count can grow up to `SB_SNS_MAX_LANES` and cannot shrink. Each optional
+array has one entry per lane. Lower priority numbers send first, so priorities
+`{0, 1}` let lane zero go ahead of lane one. A busy lane can starve lower priorities.
+Positive weights divide bandwidth within one priority. NULL gives all lanes the same
+priority or weight. Scheduling applies only to outgoing traffic.
+
+`SNSSendMessageOnLane` takes a zero-based lane index and copies the caller's bytes
+before returning. Its result and message number follow `SNSSendMessageToConnection`.
+Allocation failure returns `SB_FAILED` with both outputs zero. Received descriptors
+report the incoming `lane` in the former reserved field. Message numbers are local
+to each lane. Only reliable messages on the same lane have ordered delivery.
+`SNSGetConnectionRealTimeStatusWithLanes` reads connection totals and the requested
+prefix of outbound lane statistics together. With multiple lanes, use the individual
+queue times. The connection-wide queue time is undefined in this mode.
 
 Receive supplies descriptors in the caller's array. Each descriptor borrows its entire
 payload directly from a native message and carries its own lease. Only the reliable
@@ -290,8 +307,8 @@ Both sessions report IP listen, IPv6, real-time status and transport authenticat
 the client reports IP connect. Fake network simulation is reported while any session has
 the networking utilities. Session tickets are reported for the client when Steam provides
 `ISteamUser`, and always for the game server. Both sessions report P2P, which on the game
-server covers only listening. SDR, which covers the relay network functions, is reported
-while the session has its own networking utilities. A session that is not running, or that
+server covers only listening. SDR and lane support both require the session's own
+networking utilities. A session that is not running, or that
 Steam gave no SteamNetworkingSockets, returns `SB_UNAVAILABLE` with zero capabilities.
 
 `SNSInitAuthentication` asks Steam to acquire the certificates the session needs for
@@ -380,7 +397,8 @@ exports, exact-version availability and retry, SteamID/screenshots, cookie/certi
 forwarding, stream events, context isolation, cancellation and reentrant destruction.
 `SteamBridge.SteamNetworkingSockets` exercises IPv4-mapped and IPv6 connections
 between mock client and server sessions, callback routing, bidirectional batched
-delivery, lease lifetime, send failures, configuration, global network simulation
+delivery, lease lifetime, send failures, lane configuration, independent message numbers,
+per-lane queue times, connection configuration, global network simulation
 settings and their read-back with inheritance, diagnostics text, address formatting and
 parsing (IPv4, IPv4-mapped and IPv6 forms, bracketed ports, round trips through formatting,
 malformed text and out-of-range ports), status fields and session restart. P2P coverage

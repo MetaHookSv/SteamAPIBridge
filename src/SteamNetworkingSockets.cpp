@@ -14,8 +14,9 @@ static_assert(sizeof(SteamBridgeSNSAddress) == 18 && offsetof(SteamBridgeSNSAddr
 static_assert(sizeof(SteamBridgeSNSConnectionInfo) == 168 && offsetof(SteamBridgeSNSConnectionInfo, debug) == 38);
 static_assert(sizeof(SteamBridgeSNSEvent) == 184 && offsetof(SteamBridgeSNSEvent, info) == 16);
 static_assert(sizeof(SteamBridgeSNSMessage) == 48 && offsetof(SteamBridgeSNSMessage, data) == 24 && offsetof(SteamBridgeSNSMessage, bytes) == 32 &&
-              offsetof(SteamBridgeSNSMessage, reserved) == 44);
+              offsetof(SteamBridgeSNSMessage, lane) == 44 && offsetof(SteamBridgeSNSMessage, reserved) == 44);
 static_assert(sizeof(SteamBridgeSNSRealTimeStatus) == 40 && offsetof(SteamBridgeSNSRealTimeStatus, sendRate) == 24);
+static_assert(sizeof(SteamBridgeSNSLaneStatus) == 24 && offsetof(SteamBridgeSNSLaneStatus, sentUnackedReliable) == 16);
 static_assert(sizeof(SteamBridgeSNSAuthenticationStatus) == 260 && offsetof(SteamBridgeSNSAuthenticationStatus, debug) == 4);
 static_assert(sizeof(SteamBridgeSNSRouteInfo) == 20 && offsetof(SteamBridgeSNSRouteInfo, remotePOP) == 16);
 static_assert(sizeof(SteamBridgeSNSRelayNetworkStatus) == 272 && offsetof(SteamBridgeSNSRelayNetworkStatus, debug) == 16);
@@ -106,7 +107,9 @@ public:
         auto entry = entries.find(id);
         return entry == entries.end() ? NoTransport : entry->second.transport;
     }
-    void Remove(uint32_t id)
+    // Only for a connection already resolved by WithConnection. Steam configures each direction independently.
+    int32_t& OutboundLanes(uint32_t id) { return entries.at(id).outboundLanes; }
+    void     Remove(uint32_t id)
     {
         publicIDs.erase(Native(id));
         entries.erase(id);
@@ -132,6 +135,7 @@ private:
         uint32_t native;
         uint32_t listener;
         uint32_t transport;
+        int32_t  outboundLanes{1};
     };
     std::unordered_map<uint32_t, Entry>    entries;
     std::unordered_map<uint32_t, uint32_t> publicIDs;
@@ -210,8 +214,8 @@ uint64_t CapabilityBits(const Session& session)
     if (RoleOf(session) == ClientRole) capabilities |= SB_SNS_CAP_IP_CONNECT;
     // The fake packet settings are global and go through whichever session has the utilities.
     if (AnyUtils()) capabilities |= SB_SNS_CAP_FAKE_NETWORK;
-    // The relay network functions use the session's own utilities.
-    if (session.utils) capabilities |= SB_SNS_CAP_SDR;
+    // Relay network functions and allocating outbound messages use the session's own utilities.
+    if (session.utils) capabilities |= SB_SNS_CAP_SDR | SB_SNS_CAP_LANES;
     return capabilities;
 }
 
@@ -411,6 +415,7 @@ bool LeaseMessage(Session& session, SteamNetworkingMessage_t* message, SteamBrid
     descriptor.userData      = message->m_nConnUserData;
     descriptor.messageNumber = message->m_nMessageNumber;
     descriptor.flags         = message->m_nFlags & k_nSteamNetworkingSend_Reliable;
+    descriptor.lane          = message->m_idxLane;
     return true;
 }
 
@@ -680,6 +685,20 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionUserData(SteamBri
     });
 }
 
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSConfigureConnectionLanes(SteamBridgeSNSConnectionHandle connection, int32_t laneCount, const int32_t* priorities, const uint16_t* weights)
+{
+    if (laneCount < 1 || laneCount > SB_SNS_MAX_LANES) return SB_INVALID_ARGUMENT;
+    if (weights && std::find(weights, weights + laneCount, 0) != weights + laneCount) return SB_INVALID_ARGUMENT;
+    return WithConnection(connection, [&](Session& session, uint32_t native) {
+        if (!session.utils) return SB_UNAVAILABLE;
+        auto& configured = session.connections.OutboundLanes(connection);
+        if (laneCount < configured) return SB_INVALID_ARGUMENT;
+        if (session.sockets->ConfigureConnectionLanes(native, laneCount, priorities, weights) != k_EResultOK) return SB_FAILED;
+        configured = laneCount;
+        return SB_OK;
+    });
+}
+
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSendMessageToConnection(SteamBridgeSNSConnectionHandle connection, const void* data, uint32_t bytes, int32_t flags, int32_t* result, int64_t* messageNumber)
 {
     if (!result || !messageNumber) return SB_INVALID_ARGUMENT;
@@ -691,6 +710,36 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSendMessageToConnection(SteamB
         *result        = session.sockets->SendMessageToConnection(native, data, bytes, flags, &number);
         *messageNumber = number;
         return *result == k_EResultOK ? SB_OK : SB_FAILED;
+    });
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSendMessageOnLane(SteamBridgeSNSConnectionHandle connection, uint32_t lane, const void* data, uint32_t bytes, int32_t flags, int32_t* result, int64_t* messageNumber)
+{
+    if (!result || !messageNumber) return SB_INVALID_ARGUMENT;
+    *result        = 0;
+    *messageNumber = 0;
+    if ((bytes && !data) || bytes > k_cbMaxSteamNetworkingSocketsMessageSizeSend) return SB_INVALID_ARGUMENT;
+    if (!lane) return SteamBridge_SNSSendMessageToConnection(connection, data, bytes, flags, result, messageNumber);
+    return WithConnection(connection, [&](Session& session, uint32_t native) {
+        if (!session.utils) return SB_UNAVAILABLE;
+        if (lane >= uint32_t(session.connections.OutboundLanes(connection))) return SB_INVALID_ARGUMENT;
+        auto* message = session.utils->AllocateMessage(int(bytes));
+        if (!message) return SB_FAILED;
+        if (bytes) std::memcpy(message->m_pData, data, bytes);
+        message->m_conn    = native;
+        message->m_nFlags  = flags;
+        message->m_idxLane = uint16(lane);
+        // Steam owns the allocation on both success and failure. A negative number is the negated EResult.
+        int64 number{};
+        session.sockets->SendMessages(1, &message, &number, true);
+        if (number <= 0)
+        {
+            *result = int32_t(-number);
+            return SB_FAILED;
+        }
+        *result        = k_EResultOK;
+        *messageNumber = number;
+        return SB_OK;
     });
 }
 
@@ -720,11 +769,20 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSReleaseMessages(const SteamBri
 
 SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionRealTimeStatus(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSRealTimeStatus* status)
 {
+    return SteamBridge_SNSGetConnectionRealTimeStatusWithLanes(connection, status, 0, nullptr);
+}
+
+SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionRealTimeStatusWithLanes(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSRealTimeStatus* status, int32_t laneCount, SteamBridgeSNSLaneStatus* lanes)
+{
+    if (status) *status = {};
+    if (laneCount < 0 || laneCount > SB_SNS_MAX_LANES || (laneCount && !lanes)) return SB_INVALID_ARGUMENT;
+    if (laneCount) std::fill_n(lanes, laneCount, SteamBridgeSNSLaneStatus{});
     if (!status) return SB_INVALID_ARGUMENT;
-    *status = {};
     return WithConnection(connection, [&](Session& session, uint32_t native) {
-        SteamNetConnectionRealTimeStatus_t realTime{};
-        if (session.sockets->GetConnectionRealTimeStatus(native, &realTime, 0, nullptr) != k_EResultOK) return SB_FAILED;
+        if (laneCount && laneCount > session.connections.OutboundLanes(connection)) return SB_INVALID_ARGUMENT;
+        SteamNetConnectionRealTimeStatus_t     realTime{};
+        SteamNetConnectionRealTimeLaneStatus_t nativeLanes[SB_SNS_MAX_LANES];
+        if (session.sockets->GetConnectionRealTimeStatus(native, &realTime, laneCount, laneCount ? nativeLanes : nullptr) != k_EResultOK) return SB_FAILED;
         status->state               = realTime.m_eState;
         status->ping                = realTime.m_nPing;
         status->qualityLocal        = realTime.m_flConnectionQualityLocal;
@@ -734,6 +792,13 @@ SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionRealTimeStatus(St
         status->pendingReliable     = realTime.m_cbPendingReliable;
         status->sentUnackedReliable = realTime.m_cbSentUnackedReliable;
         status->queueTime           = realTime.m_usecQueueTime;
+        for (int32_t i = 0; i < laneCount; ++i)
+        {
+            lanes[i].queueTime           = nativeLanes[i].m_usecQueueTime;
+            lanes[i].pendingUnreliable   = nativeLanes[i].m_cbPendingUnreliable;
+            lanes[i].pendingReliable     = nativeLanes[i].m_cbPendingReliable;
+            lanes[i].sentUnackedReliable = nativeLanes[i].m_cbSentUnackedReliable;
+        }
         return SB_OK;
     });
 }

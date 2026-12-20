@@ -502,6 +502,19 @@ class NetworkingSockets;
 extern NetworkingSockets clientSockets, serverSockets;
 int                      snsMessages{};
 EResult                  snsSendResult = k_EResultOK;
+FakeMessage*             AllocateSNSMessage(int bytes)
+{
+    auto* message = new FakeMessage;
+    ++snsMessages;
+    message->m_pfnRelease = [](SteamNetworkingMessage_t* msg) {
+        --snsMessages;
+        delete static_cast<FakeMessage*>(msg);
+    };
+    message->bytes.resize(bytes);
+    message->m_pData  = message->bytes.data();
+    message->m_cbSize = bytes;
+    return message;
+}
 // The networking interfaces Steam provides to the client [0] and the game server [1];
 // MockHostSetSNSInterfaces changes them.
 struct SNSInterfaces
@@ -517,7 +530,8 @@ struct Endpoint
     HSteamNetConnection      remote{};
     SteamNetConnectionInfo_t info{};
     HSteamNetPollGroup       group{};
-    int64                    userData{-1}, nextNumber{};
+    int64                    userData{-1};
+    std::vector<int64>       nextNumber{0}; // One message sequence per outbound lane.
     std::string              name;
     std::map<int, int32>     config; // The settings made on this connection.
     bool                     p2p{};
@@ -786,9 +800,25 @@ public:
         if (text && capacity > 0) std::memcpy(text, status.data(), size_t(capacity));
         return int(status.size()) + 1;
     }
+    EResult ConfigureConnectionLanes(HSteamNetConnection id, int count, const int* priorities, const uint16* weights) override
+    {
+        auto& numbers = connections.at(id).nextNumber;
+        if (count < int(numbers.size())) return k_EResultInvalidParam;
+        forwarded.snsLastPriority = priorities ? priorities[count - 1] : 0;
+        forwarded.snsLastWeight   = weights ? weights[count - 1] : 1;
+        numbers.resize(count);
+        return k_EResultOK;
+    }
     EResult GetConnectionRealTimeStatus(HSteamNetConnection id, SteamNetConnectionRealTimeStatus_t* rt, int lanes, SteamNetConnectionRealTimeLaneStatus_t* lane) override
     {
-        if (!connections.count(id) || lanes || lane) return k_EResultInvalidParam;
+        if (!connections.count(id) || lanes > int(connections.at(id).nextNumber.size()) || (lanes != 0) != (lane != nullptr)) return k_EResultInvalidParam;
+        for (int i = 0; i < lanes; ++i)
+        {
+            lane[i].m_cbPendingUnreliable   = 1 + i;
+            lane[i].m_cbPendingReliable     = 2 + i;
+            lane[i].m_cbSentUnackedReliable = 3 + i;
+            lane[i].m_usecQueueTime         = INT64_C(5000000000) + i;
+        }
         rt->m_eState                    = connections.at(id).info.m_eState;
         rt->m_nPing                     = 17;
         rt->m_flConnectionQualityLocal  = 0.5f;
@@ -800,26 +830,38 @@ public:
         rt->m_usecQueueTime             = INT64_C(5000000000);
         return k_EResultOK;
     }
-    EResult SendMessageToConnection(HSteamNetConnection id, const void* data, uint32 bytes, int flags, int64* number) override
+    EResult Deliver(HSteamNetConnection id, FakeMessage* m, int64* number)
     {
-        forwarded.snsFlags = flags;
+        forwarded.snsFlags = m->m_nFlags;
         if (snsSendResult != k_EResultOK) return snsSendResult;
         auto& c = connections.at(id);
         if (!c.peer) return k_EResultInvalidState;
-        auto* m = new FakeMessage;
-        ++snsMessages;
-        m->m_pfnRelease = [](SteamNetworkingMessage_t* msg) {
-            --snsMessages;
-            delete static_cast<FakeMessage*>(msg);
-        };
-        if (bytes) m->bytes.assign(static_cast<const char*>(data), static_cast<const char*>(data) + bytes);
-        m->m_pData          = m->bytes.data();
-        m->m_cbSize         = bytes;
+        if (m->m_idxLane >= c.nextNumber.size()) return k_EResultInvalidParam;
         m->m_conn           = c.remote;
-        m->m_nFlags         = flags;
-        m->m_nMessageNumber = *number = ++c.nextNumber;
+        m->m_nMessageNumber = *number = ++c.nextNumber[m->m_idxLane];
         c.peer->messages.push_back(m);
         return k_EResultOK;
+    }
+    EResult SendMessageToConnection(HSteamNetConnection id, const void* data, uint32 bytes, int flags, int64* number) override
+    {
+        auto* m     = AllocateSNSMessage(int(bytes));
+        m->m_nFlags = flags;
+        if (bytes) std::memcpy(m->m_pData, data, bytes);
+        const auto result = Deliver(id, m, number);
+        if (result != k_EResultOK) m->Release();
+        return result;
+    }
+    void SendMessages(int count, SteamNetworkingMessage_t** batch, int64* numbers, bool deleteFailed) override
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            auto*      m = static_cast<FakeMessage*>(batch[i]);
+            int64      number{};
+            const auto result = Deliver(m->m_conn, m, &number);
+            if (numbers) numbers[i] = result == k_EResultOK ? number : -int64(result);
+            if (result != k_EResultOK && deleteFailed) m->Release();
+            if (result == k_EResultOK && !deleteFailed) batch[i] = nullptr;
+        }
     }
     int Receive(bool poll, uint32 id, SteamNetworkingMessage_t** out, int capacity)
     {
@@ -915,8 +957,13 @@ class NetworkingUtils final : public StubNetworkingUtils
 {
 public:
     explicit NetworkingUtils(NetworkingSockets& owner) : sockets(owner) {}
-    NetworkingSockets& sockets;
-    bool               SetConfigValue(ESteamNetworkingConfigValue key, ESteamNetworkingConfigScope scope, intptr_t object, ESteamNetworkingConfigDataType type, const void* value) override
+    NetworkingSockets&        sockets;
+    SteamNetworkingMessage_t* AllocateMessage(int bytes) override
+    {
+        // The test can fail allocation before SendMessages has a result to return.
+        return snsSendResult == k_EResultNone ? nullptr : AllocateSNSMessage(bytes);
+    }
+    bool SetConfigValue(ESteamNetworkingConfigValue key, ESteamNetworkingConfigScope scope, intptr_t object, ESteamNetworkingConfigDataType type, const void* value) override
     {
         if (scope == k_ESteamNetworkingConfig_Global)
         {

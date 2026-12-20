@@ -444,7 +444,7 @@ extern "C"
     // A snapshot of Steam's SteamNetConnectionRealTimeStatus_t for the whole connection.
     typedef struct SteamBridgeSNSRealTimeStatus
     {
-        int64_t queueTime; // Microseconds.
+        int64_t queueTime; // Microseconds. With multiple lanes, use each lane's queueTime instead.
         int32_t state;     // ESteamNetworkingConnectionState.
         int32_t ping;      // Milliseconds.
         float   qualityLocal;
@@ -454,12 +454,21 @@ extern "C"
         int32_t pendingReliable;
         int32_t sentUnackedReliable;
     } SteamBridgeSNSRealTimeStatus;
+    // One outbound lane in the same snapshot as SteamBridgeSNSRealTimeStatus.
+    typedef struct SteamBridgeSNSLaneStatus
+    {
+        int64_t  queueTime; // Microseconds.
+        int32_t  pendingUnreliable;
+        int32_t  pendingReliable;
+        int32_t  sentUnackedReliable;
+        uint32_t reserved;
+    } SteamBridgeSNSLaneStatus;
     // A received message. data stays valid until its lease is released or the session shuts down.
     typedef struct SteamBridgeSNSMessage
     {
         SteamBridgeSNSLease lease;
-        int64_t             userData; // The connection's user data when the message was received.
-        int64_t             messageNumber;
+        int64_t             userData;      // The connection's user data when the message was received.
+        int64_t             messageNumber; // Independent sequence for each lane.
         // dataStorage keeps the pointer 8 bytes wide on 32-bit targets; read data.
         union
         {
@@ -469,7 +478,11 @@ extern "C"
         uint32_t                       bytes;
         SteamBridgeSNSConnectionHandle connection;
         int32_t                        flags; // Only k_nSteamNetworkingSend_Reliable is set.
-        uint32_t                       reserved;
+        union
+        {
+            uint32_t lane;     // Incoming lane index, zero on a default connection.
+            uint32_t reserved; // Previous name of this field.
+        };
     } SteamBridgeSNSMessage;
     // Events are borrowed during synchronous host/server callback dispatch. NULL stops delivery.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetCallback(uint32_t gameServer, SteamBridgeSNSCallback callback, void* user);
@@ -503,8 +516,19 @@ extern "C"
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionInfo(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSConnectionInfo* info);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetConnectionUserData(SteamBridgeSNSConnectionHandle connection, int64_t userData);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionUserData(SteamBridgeSNSConnectionHandle connection, int64_t* userData);
+    enum
+    {
+        SB_SNS_MAX_LANES = 255
+    };
+    // Configure 1..SB_SNS_MAX_LANES outbound lanes. The count starts at one and cannot decrease.
+    // Each array has laneCount entries or is NULL for equal priorities or weights. Lower priority
+    // numbers send first. Positive weights share bandwidth among lanes of the same priority.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSConfigureConnectionLanes(SteamBridgeSNSConnectionHandle connection, int32_t laneCount, const int32_t* priorities, const uint16_t* weights);
     // Pass Steam send flags unchanged. An SDK rejection returns SB_FAILED and its numeric EResult.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSendMessageToConnection(SteamBridgeSNSConnectionHandle connection, const void* data, uint32_t bytes, int32_t flags, int32_t* result, int64_t* messageNumber);
+    // Copies the payload to a configured outbound lane. Same result and messageNumber contract
+    // as SNSSendMessageToConnection, which always uses lane zero.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSendMessageOnLane(SteamBridgeSNSConnectionHandle connection, uint32_t lane, const void* data, uint32_t bytes, int32_t flags, int32_t* result, int64_t* messageNumber);
     // Receives up to capacity descriptors. Only the reliable bit is preserved in flags.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSReceiveMessagesOnConnection(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSMessage* messages, int32_t capacity, int32_t* count);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSReceiveMessagesOnPollGroup(SteamBridgeSNSPollGroupHandle group, SteamBridgeSNSMessage* messages, int32_t capacity, int32_t* count);
@@ -512,6 +536,9 @@ extern "C"
     // a lease again is harmless, including after its session shut down.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSReleaseMessages(const SteamBridgeSNSLease* leases, int32_t count);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionRealTimeStatus(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSRealTimeStatus* status);
+    // Fetch connection totals and the first laneCount outbound lanes in a single call.
+    // laneCount can be zero (lanes may be NULL) up to the number configured.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSGetConnectionRealTimeStatusWithLanes(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSRealTimeStatus* status, int32_t laneCount, SteamBridgeSNSLaneStatus* lanes);
     // Only the SB_SNS_CONFIG_* keys are accepted.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetConnectionConfigValue(SteamBridgeSNSConnectionHandle connection, SteamBridgeSNSConfigKey key, int32_t value);
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_SNSSetListenSocketConfigValue(SteamBridgeSNSListenSocketHandle listenSocket, SteamBridgeSNSConfigKey key, int32_t value);
@@ -607,7 +634,9 @@ extern "C"
         // The session's half of session tickets: SteamBridge_UserGetAuthSessionTicket and
         // SteamBridge_UserCancelAuthTicket for the client, SteamBridge_ServerBeginAuthSession and
         // SteamBridge_ServerEndAuthSession for the game server.
-        SB_SNS_CAP_SESSION_TICKET = 0x100
+        SB_SNS_CAP_SESSION_TICKET = 0x100,
+        // Outbound lanes and per-lane status. Sending uses the session's own networking utilities.
+        SB_SNS_CAP_LANES = 0x200
     };
     // Writes the SB_SNS_CAP_* bits of the session gameServer selects. SB_UNAVAILABLE, with
     // *capabilities zero: the session is not running or Steam has no SteamNetworkingSockets for it.

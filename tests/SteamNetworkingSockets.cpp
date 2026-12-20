@@ -32,10 +32,10 @@ struct Fixture
     SetRelayNetworkFn   setRelayNetwork;
 };
 constexpr uint64_t ServerCapabilities = SB_SNS_CAP_IP_LISTEN | SB_SNS_CAP_IPV6 | SB_SNS_CAP_REAL_TIME_STATUS | SB_SNS_CAP_TRANSPORT_AUTHENTICATION | SB_SNS_CAP_FAKE_NETWORK |
-    SB_SNS_CAP_P2P | SB_SNS_CAP_SDR | SB_SNS_CAP_SESSION_TICKET;
+    SB_SNS_CAP_P2P | SB_SNS_CAP_SDR | SB_SNS_CAP_SESSION_TICKET | SB_SNS_CAP_LANES;
 constexpr uint64_t ClientCapabilities = ServerCapabilities | SB_SNS_CAP_IP_CONNECT;
-// Clears the relay network bit, for a session without its own networking utilities.
-constexpr uint64_t NoSDR       = ~uint64_t(SB_SNS_CAP_SDR);
+// Both relay access and allocating messages require this session's networking utilities.
+constexpr uint64_t NoUtils     = ~uint64_t(SB_SNS_CAP_SDR | SB_SNS_CAP_LANES);
 constexpr uint32_t UnknownRole = 2;
 // Arguments of MockHostSetSNSInterfaces.
 constexpr int Missing = 0, Present = 1;
@@ -175,7 +175,7 @@ void Exchange(const Fixture& f, SteamBridgeSNSConnectionHandle out, SteamBridgeS
             bool        isReliable = (role == Server) == (i == 0);
             assert((isReliable ? k_nSteamNetworkingSend_Reliable : 0) == msg.flags);
             assert((role == Server ? in : out) == msg.connection && UserData == msg.userData);
-            assert(i + 1 == msg.messageNumber && data.size() == msg.bytes);
+            assert(0 == msg.lane && i + 1 == msg.messageNumber && data.size() == msg.bytes);
             assert(0 == std::memcmp(data.data(), msg.data, msg.bytes));
         }
         // A lease that was never issued fails the whole list, and nothing is released.
@@ -708,7 +708,7 @@ void CheckFakeNetworkFollowsUtilities(const Fixture& f, const char* runtime)
     // The client has none: they come and go with the game server's.
     f.setInterfaces(Client, Present, Missing);
     StartClient(runtime);
-    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoFakeNetwork & NoSDR);
+    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoFakeNetwork & NoUtils);
     CheckRelayNetworkUnavailable(Client);
     // Reading settings needs the networking utilities too.
     SteamBridgeSNSConnectionHandle first{}, second{};
@@ -717,13 +717,18 @@ void CheckFakeNetworkFollowsUtilities(const Fixture& f, const char* runtime)
     CheckGlobalInt32(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, SB_UNAVAILABLE, 0);
     // The relay network needs the session's own utilities, so the client never reports it.
     StartServer();
-    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoSDR);
+    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoUtils);
+    assert(SB_UNAVAILABLE == SteamBridge_SNSConfigureConnectionLanes(first, 2, nullptr, nullptr));
+    int32_t result = -1;
+    int64_t number = -1;
+    assert(SB_UNAVAILABLE == SteamBridge_SNSSendMessageOnLane(first, 1, nullptr, 0, 0, &result, &number));
+    assert(0 == result && 0 == number);
     assert(SB_OK == SteamBridge_SNSSetGlobalConfigValueInt32(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, 1));
     SteamBridge_ServerShutdown();
-    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoFakeNetwork & NoSDR);
+    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoFakeNetwork & NoUtils);
     assert(SB_UNAVAILABLE == SteamBridge_SNSSetGlobalConfigValueInt32(SB_SNS_GLOBAL_CONFIG_FAKE_PACKET_LAG_SEND, 1));
     StartServer();
-    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoSDR);
+    CheckCapabilities(Client, SB_OK, ClientCapabilities & NoUtils);
     SteamBridge_HostShutdown();
     f.setInterfaces(Client, Present, Present);
 
@@ -731,11 +736,11 @@ void CheckFakeNetworkFollowsUtilities(const Fixture& f, const char* runtime)
     f.setInterfaces(Server, Present, Missing);
     StartClient(runtime);
     StartServer();
-    CheckCapabilities(Server, SB_OK, ServerCapabilities & NoSDR);
+    CheckCapabilities(Server, SB_OK, ServerCapabilities & NoUtils);
     SteamBridge_HostShutdown();
     StartDedicated(runtime);
     StartServer();
-    CheckCapabilities(Server, SB_OK, ServerCapabilities & NoFakeNetwork & NoSDR);
+    CheckCapabilities(Server, SB_OK, ServerCapabilities & NoFakeNetwork & NoUtils);
     SteamBridge_HostShutdown();
     f.setInterfaces(Server, Present, Present);
 }
@@ -974,6 +979,110 @@ void RunRelayNetwork(const Fixture& f, const char* runtime)
     SteamBridge_HostShutdown();
     assert(0 == f.stat(MOCK_HOST_QUEUED) && 0 == f.stat(MOCK_HOST_CALLBACKS));
 }
+void CheckLaneConfig(const Fixture& f, const Scenario& s)
+{
+    constexpr int32_t  priorities[] = {-1, 3};
+    constexpr uint16_t weights[]    = {7, 2};
+    constexpr uint16_t badWeights[] = {7, 0};
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSConfigureConnectionLanes(s.listen, 2, nullptr, nullptr));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSConfigureConnectionLanes(s.out, 0, nullptr, nullptr));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSConfigureConnectionLanes(s.out, SB_SNS_MAX_LANES + 1, nullptr, nullptr));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSConfigureConnectionLanes(s.out, 2, priorities, badWeights));
+    assert(SB_OK == SteamBridge_SNSConfigureConnectionLanes(s.out, 2, priorities, weights));
+    assert(priorities[1] == f.forwarded()->snsLastPriority && weights[1] == f.forwarded()->snsLastWeight);
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSConfigureConnectionLanes(s.out, 1, nullptr, nullptr));
+}
+
+// Each direction configures its own outbound lanes. Receiving a lane does not configure it for sending.
+void ExchangeOnLanes(const Fixture& f, const Scenario& s)
+{
+    constexpr int flags     = k_nSteamNetworkingSend_ReliableNoNagle;
+    int32_t       result    = -1;
+    int64_t       number    = -1;
+    char          payload[] = "lane";
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSendMessageOnLane(s.in, 1, payload, sizeof(payload), flags, &result, &number));
+    assert(0 == result && 0 == number);
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSendMessageOnLane(s.out, 2, payload, sizeof(payload), flags, &result, &number));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSendMessageOnLane(s.out, 1, nullptr, 1, flags, &result, &number));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSendMessageOnLane(s.out, 1, payload, k_cbMaxSteamNetworkingSocketsMessageSizeSend + 1, flags, &result, &number));
+    f.sendResult(k_EResultNone); // AllocateMessage fails, so Steam has no send result.
+    assert(SB_FAILED == SteamBridge_SNSSendMessageOnLane(s.out, 1, payload, sizeof(payload), flags, &result, &number));
+    assert(0 == result && 0 == number && 0 == f.stat(MOCK_SNS_MESSAGES));
+    for (auto error : {k_EResultLimitExceeded, k_EResultInvalidState})
+    {
+        f.sendResult(error);
+        assert(SB_FAILED == SteamBridge_SNSSendMessageOnLane(s.out, 1, payload, sizeof(payload), flags, &result, &number));
+        assert(error == result && 0 == number && 0 == f.stat(MOCK_SNS_MESSAGES));
+    }
+    f.sendResult(k_EResultOK);
+    assert(SB_OK == SteamBridge_SNSSendMessageOnLane(s.out, 1, payload, sizeof(payload), flags, &result, &number));
+    assert(k_EResultOK == result && 1 == number && flags == f.forwarded()->snsFlags);
+    payload[0] = 'x';
+    assert(SB_OK == SteamBridge_SNSSendMessageOnLane(s.out, 0, "g", 1, flags, &result, &number));
+    assert(k_EResultOK == result && 1 == number);
+    assert(SB_OK == SteamBridge_SNSConfigureConnectionLanes(s.out, 2, nullptr, nullptr));
+    assert(SB_OK == SteamBridge_SNSSendMessageOnLane(s.out, 1, nullptr, 0, flags, &result, &number));
+    assert(2 == number);
+    SteamBridgeSNSMessage messages[3]{};
+    int32_t               count{};
+    assert(SB_OK == SteamBridge_SNSReceiveMessagesOnPollGroup(s.group, messages, 3, &count));
+    assert(3 == count);
+    int64_t last[2]{};
+    for (const auto& message : messages)
+    {
+        assert(s.in == message.connection && k_nSteamNetworkingSend_Reliable == message.flags);
+        assert(message.lane < 2);
+        assert(++last[message.lane] == message.messageNumber);
+        if (!message.lane) assert(1 == message.bytes && !std::memcmp(message.data, "g", 1));
+        else if (message.messageNumber == 1)
+            assert(sizeof(payload) == message.bytes && !std::memcmp(message.data, "lane", sizeof(payload)));
+        else
+            assert(0 == message.bytes);
+        assert(SB_OK == SteamBridge_SNSReleaseMessages(&message.lease, 1));
+    }
+    assert(1 == last[0] && 2 == last[1] && 0 == f.stat(MOCK_SNS_MESSAGES));
+
+    assert(SB_OK == SteamBridge_SNSConfigureConnectionLanes(s.in, 2, nullptr, nullptr));
+    assert(SB_OK == SteamBridge_SNSSendMessageOnLane(s.in, 1, payload, sizeof(payload), k_nSteamNetworkingSend_UnreliableNoNagle, &result, &number));
+    assert(SB_OK == SteamBridge_SNSReceiveMessagesOnConnection(s.out, messages, 1, &count));
+    assert(1 == count && 1 == messages[0].lane && 1 == messages[0].messageNumber && 0 == messages[0].flags);
+    assert(SB_OK == SteamBridge_SNSReleaseMessages(&messages[0].lease, 1));
+}
+
+void CheckLaneStatus(const Scenario& s)
+{
+    SteamBridgeSNSRealTimeStatus status{};
+    SteamBridgeSNSLaneStatus     lanes[2]{};
+    assert(SB_OK == SteamBridge_SNSGetConnectionRealTimeStatusWithLanes(s.out, &status, 2, lanes));
+    assert(17 == status.ping && 9000 == status.sendRate);
+    assert(INT64_C(5000000000) == lanes[0].queueTime && INT64_C(5000000001) == lanes[1].queueTime);
+    assert(2 == lanes[1].pendingUnreliable && 3 == lanes[1].pendingReliable && 4 == lanes[1].sentUnackedReliable);
+    assert(SB_OK == SteamBridge_SNSGetConnectionRealTimeStatusWithLanes(s.out, &status, 1, lanes));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionRealTimeStatusWithLanes(s.out, &status, 2, nullptr));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionRealTimeStatusWithLanes(s.out, &status, -1, lanes));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionRealTimeStatusWithLanes(s.out, &status, SB_SNS_MAX_LANES + 1, lanes));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionRealTimeStatusWithLanes(s.out, nullptr, 2, lanes));
+    assert(SB_OK == SteamBridge_SNSGetConnectionRealTimeStatusWithLanes(s.out, &status, 2, lanes));
+    assert(SB_OK == SteamBridge_SNSCloseConnection(s.out, 0, nullptr, 0));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSGetConnectionRealTimeStatusWithLanes(s.out, &status, 2, lanes));
+    assert(0 == status.sendRate && 0 == lanes[0].queueTime && 0 == lanes[1].pendingReliable);
+    int32_t result = -1;
+    int64_t number = -1;
+    assert(SB_INVALID_ARGUMENT == SteamBridge_SNSSendMessageOnLane(s.out, 1, nullptr, 0, 0, &result, &number));
+    assert(0 == result && 0 == number);
+}
+
+void RunLanes(const Fixture& f, const char* runtime, const SteamBridgeSNSAddress& ip)
+{
+    Scenario s;
+    StartSessions(runtime, s, ip);
+    Connect(s, ip);
+    CheckLaneConfig(f, s);
+    ExchangeOnLanes(f, s);
+    CheckLaneStatus(s);
+    SteamBridge_HostShutdown();
+    assert(0 == f.stat(MOCK_SNS_HANDLES) && 0 == f.stat(MOCK_SNS_MESSAGES));
+}
 void Run(const Fixture& f, const char* runtime, const SteamBridgeSNSAddress& ip, const char* ipText, const char* hostText, bool closeListener)
 {
     Scenario s;
@@ -1008,6 +1117,7 @@ int main(int argc, char** argv)
     RunRelayNetwork(f, argv[1]);
     SteamBridgeSNSAddress ipv4{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1}, 27015};
     SteamBridgeSNSAddress ipv6{{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 27016};
+    RunLanes(f, argv[1], ipv4);
     Run(f, argv[1], ipv4, "192.0.2.1:27015", "192.0.2.1", false);
     Run(f, argv[1], ipv6, "[2001:db8:0:0:0:0:0:1]:27016", "[2001:db8:0:0:0:0:0:1]", true);
     platform::UnloadRuntime(module);

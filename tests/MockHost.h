@@ -80,6 +80,7 @@ struct MockHostForwardedData
     uint64_t p2pRemoteSteamID;
     int      relayInits;
     float    relayMaxAge;
+    int      snsLastPriority, snsLastWeight;
 };
 // The SteamIDs of the fixture's client and game server.
 constexpr uint64_t MockClientSteamID     = 76561198000000001;
