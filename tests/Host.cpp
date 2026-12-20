@@ -9,7 +9,7 @@
 
 using SetIntFn     = void(S_CALLTYPE*)(int);
 using StatFn       = int(S_CALLTYPE*)(int);
-using ForwardedFn  = const MockHostForwardedData*(S_CALLTYPE*)();
+using ForwardedFn  = const void*(S_CALLTYPE*)();
 using QueueFn      = void(S_CALLTYPE*)(int, int, const void*, int);
 using QueueFakeFn  = void(S_CALLTYPE*)(int, uint32_t, uint16_t, int);
 using SetFakeIPFn  = void(S_CALLTYPE*)(int, uint32_t, uint16_t);
@@ -20,18 +20,22 @@ using SetDetailsFn = void(S_CALLTYPE*)(const char*, const char*, int);
 using AnswerFn     = void(S_CALLTYPE*)(int, int);
 namespace mock
 {
-SetIntFn     failInit, voiceResult, setAuthTicket, setBeginAuthSession;
-StatFn       stat;
-ForwardedFn  forwarded;
-QueueFn      queue;
-QueueFakeFn  queueFake;
-SetFakeIPFn  setFakeIP;
-EmitDebugFn  emitDebug;
-SetAppsFn    setApps;
-SetTextFn    setLaunchCommandLine;
-SetIntFn     setFriends, pingAnswer, playersAnswer;
-SetDetailsFn setServerDetails;
-AnswerFn     listAnswer;
+SetIntFn                     failInit, voiceResult, setAuthTicket, setBeginAuthSession;
+StatFn                       stat;
+ForwardedFn                  getForwarded;
+QueueFn                      queue;
+QueueFakeFn                  queueFake;
+SetFakeIPFn                  setFakeIP;
+EmitDebugFn                  emitDebug;
+SetAppsFn                    setApps;
+SetTextFn                    setLaunchCommandLine;
+SetIntFn                     setFriends, pingAnswer, playersAnswer;
+SetDetailsFn                 setServerDetails;
+AnswerFn                     listAnswer;
+const MockHostForwardedData* forwarded()
+{
+    return static_cast<const MockHostForwardedData*>(getForwarded());
+}
 } // namespace mock
 using namespace mock;
 
@@ -889,7 +893,7 @@ int main(int argc, char** argv)
     mock::failInit             = platform::Resolve<SetIntFn>(module, "MockHostSetFailInit");
     mock::voiceResult          = platform::Resolve<SetIntFn>(module, "MockHostSetVoiceResult");
     mock::stat                 = platform::Resolve<StatFn>(module, "MockHostStat");
-    mock::forwarded            = platform::Resolve<ForwardedFn>(module, "MockHostForwarded");
+    mock::getForwarded         = platform::Resolve<ForwardedFn>(module, "MockHostForwarded");
     mock::queue                = platform::Resolve<QueueFn>(module, "MockHostQueue");
     mock::queueFake            = platform::Resolve<QueueFakeFn>(module, "MockHostQueueFakeMessage");
     mock::setFakeIP            = platform::Resolve<SetFakeIPFn>(module, "MockHostSetFakeIP");
@@ -903,7 +907,7 @@ int main(int argc, char** argv)
     mock::playersAnswer        = platform::Resolve<SetIntFn>(module, "MockHostPlayersAnswer");
     mock::setAuthTicket        = platform::Resolve<SetIntFn>(module, "MockHostSetAuthTicket");
     mock::setBeginAuthSession  = platform::Resolve<SetIntFn>(module, "MockHostSetBeginAuthSession");
-    assert(mock::failInit && mock::voiceResult && mock::stat && mock::forwarded && mock::queue);
+    assert(mock::failInit && mock::voiceResult && mock::stat && mock::getForwarded && mock::queue);
     assert(mock::queueFake && mock::setFakeIP && mock::emitDebug && mock::setApps && mock::setLaunchCommandLine);
     assert(mock::setFriends && mock::setServerDetails && mock::listAnswer && mock::pingAnswer && mock::playersAnswer);
     assert(mock::setAuthTicket && mock::setBeginAuthSession);

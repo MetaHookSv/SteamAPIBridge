@@ -13,7 +13,7 @@ namespace
 constexpr uint32_t Client = 0, Server = 1;
 constexpr int64_t  UserData = INT64_C(0x123456789);
 using StatFn                = int(S_CALLTYPE*)(int);
-using ForwardedFn           = const MockHostForwardedData*(S_CALLTYPE*)();
+using ForwardedFn           = const void*(S_CALLTYPE*)();
 using SendResultFn          = void(S_CALLTYPE*)(int);
 using AllocateFailsFn       = void(S_CALLTYPE*)(int);
 using SetInterfacesFn       = void(S_CALLTYPE*)(int, int, int);
@@ -24,7 +24,7 @@ using SetRelayNetworkFn     = void(S_CALLTYPE*)(int, int, int, int, const char*)
 struct Fixture
 {
     StatFn              stat;
-    ForwardedFn         forwarded;
+    ForwardedFn         getForwarded;
     SendResultFn        sendResult;
     AllocateFailsFn     allocateFails;
     SetInterfacesFn     setInterfaces;
@@ -32,6 +32,11 @@ struct Fixture
     ConfigReadFaultFn   configReadFault;
     SetRouteFn          setRoute;
     SetRelayNetworkFn   setRelayNetwork;
+
+    const MockHostForwardedData* forwarded() const
+    {
+        return static_cast<const MockHostForwardedData*>(getForwarded());
+    }
 };
 constexpr uint64_t ServerCapabilities = SB_SNS_CAP_IP_LISTEN | SB_SNS_CAP_IPV6 | SB_SNS_CAP_REAL_TIME_STATUS | SB_SNS_CAP_TRANSPORT_AUTHENTICATION | SB_SNS_CAP_FAKE_NETWORK |
     SB_SNS_CAP_P2P | SB_SNS_CAP_SDR | SB_SNS_CAP_SESSION_TICKET | SB_SNS_CAP_LANES;
@@ -1162,7 +1167,7 @@ int main(int argc, char** argv)
               platform::Resolve<SetInterfacesFn>(module, "MockHostSetSNSInterfaces"),
               platform::Resolve<SetAuthenticationFn>(module, "MockHostSetSNSAuthentication"), platform::Resolve<ConfigReadFaultFn>(module, "MockHostSetSNSConfigReadFault"),
               platform::Resolve<SetRouteFn>(module, "MockHostSetSNSRoute"), platform::Resolve<SetRelayNetworkFn>(module, "MockHostSetSNSRelayNetwork")};
-    assert(f.stat && f.forwarded && f.sendResult && f.allocateFails && f.setInterfaces && f.setAuthentication && f.configReadFault && f.setRoute && f.setRelayNetwork);
+    assert(f.stat && f.getForwarded && f.sendResult && f.allocateFails && f.setInterfaces && f.setAuthentication && f.configReadFault && f.setRoute && f.setRelayNetwork);
     CheckAddressParsing();
     RunCapabilities(f, argv[1]);
     RunLocalP2P(f, argv[1]);
