@@ -49,6 +49,21 @@ inline std::string BridgeDirectory()
     auto separator = directory.find_last_of("/\\");
     return separator == std::string::npos ? std::string() : directory.substr(0, separator + 1);
 }
+// Keeps the bridge loaded for the rest of the process.
+inline bool PinBridge()
+{
+    static const int anchor = 0;
+#if defined(_WIN32)
+    HMODULE self{};
+    return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCSTR>(&anchor), &self) != FALSE;
+#else
+    Dl_info info{};
+    if (!dladdr(&anchor, &info) || !info.dli_fname) return false;
+    Module self = dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+    if (self) dlclose(self);
+    return self != nullptr;
+#endif
+}
 // Loads path, or the platform runtime beside the bridge when path is null.
 inline Module LoadRuntime(const char* path)
 {

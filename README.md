@@ -111,7 +111,12 @@ only uses the game server functions.
 
 Host functions are not thread-safe; call them from the host's main thread. FakeIP port
 send, receive and cleanup may run on any thread while the port exists, and the networking
-diagnostics callback may run on any thread. A callback
+diagnostics callback may run on any thread. Replacing or removing the diagnostics callback,
+and the shutdown that ends its session, wait until it no longer runs; the consumer may then
+unload it. Registering one keeps the bridge itself loaded for the rest of the process. The
+diagnostics callback must not call Steam or the bridge, and the caller must not hold a lock
+that callback takes. The client, matchmaking and server callbacks stay registered across
+`SteamBridge_HostShutdown`; clear them before unloading the module they live in. These callbacks
 may call `SteamBridge_HostShutdown` or `SteamBridge_ServerShutdown`; the shutdown runs
 after the native dispatcher returns. `SteamBridge_HostShutdown` shuts down an active
 game server first. Plugin contexts may use the runtime that host mode loaded; destroy
@@ -391,7 +396,8 @@ changes, duplicates, ending, late verdicts, beginning again only after the dispa
 drops them, and ending at shutdown), deferred shutdown from callbacks, game server setters and
 authentication, packets, dedicated (server-only) sessions, and FakeIP ports: datagram
 send results, delivery and dropping, cleanup, session-owned port destruction, the game
-server's FakeIP request and result event, diagnostics forwarding, and server browsing:
+server's FakeIP request and result event, diagnostics forwarding and waiting for running
+diagnostics callbacks, and server browsing:
 list kinds and filters, details, refresh and cancellation calls, list, ping and player
 answers, deferred release and cancellation from callbacks, release and cancellation at
 shutdown, favorites, friends, avatars and their images, VAC status and the matchmaking events. On Windows it also

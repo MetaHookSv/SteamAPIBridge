@@ -4,8 +4,11 @@
 #include <steam/steam_api.h>
 #include <steam/steam_gameserver.h>
 #include <steam/steamnetworkingfakeip.h>
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstring>
+#include <thread>
 
 using SetIntFn     = void(S_CALLTYPE*)(int);
 using StatFn       = int(S_CALLTYPE*)(int);
@@ -887,6 +890,100 @@ void ServerAuthSessions(const char* mock)
     assert(ended + 3 == forwarded()->sessionsEnded);
 }
 
+constexpr auto        SlowDebugCallbackTime = std::chrono::milliseconds(100);
+std::atomic<bool>     slowDebugEntered, slowDebugStopping, slowDebugFinished;
+void STEAMBRIDGE_CALL OnSlowDebug(int32_t, const char*)
+{
+    slowDebugEntered = true;
+    // Stay inside the callback until the test is about to stop it.
+    while (!slowDebugStopping)
+        std::this_thread::yield();
+    std::this_thread::sleep_for(SlowDebugCallbackTime);
+    slowDebugFinished = true;
+}
+// Runs stop while another thread is inside the diagnostics callback; stop has to wait for it.
+template <class F> void CheckWaitsForDebugCallback(F&& stop)
+{
+    slowDebugEntered  = false;
+    slowDebugStopping = false;
+    slowDebugFinished = false;
+    assert(SB_OK == SteamBridge_NetworkingSetDebugOutput(k_ESteamNetworkingSocketsDebugOutputType_Msg, OnSlowDebug));
+    std::thread steam([] { emitDebug(k_ESteamNetworkingSocketsDebugOutputType_Msg, "slow"); });
+    while (!slowDebugEntered)
+        std::this_thread::yield();
+    slowDebugStopping = true;
+    stop();
+    assert(slowDebugFinished);
+    steam.join();
+}
+std::atomic<bool>                          debugCallbackRegistered[2];
+std::atomic<int>                           debugCallbackCalls;
+template <int Index> void STEAMBRIDGE_CALL OnRegisteredDebug(int32_t, const char*)
+{
+    assert(debugCallbackRegistered[Index]);
+    std::this_thread::yield();
+    assert(debugCallbackRegistered[Index]);
+    ++debugCallbackCalls;
+}
+// Replaces and removes callbacks while other threads emit; none may run after it was replaced or removed.
+void DebugCallbackChanges()
+{
+    constexpr int     Rounds   = 2000;
+    constexpr int     MinCalls = 100;
+    std::atomic<bool> stopEmitting{};
+    auto              emit = [&] {
+        while (!stopEmitting)
+            emitDebug(k_ESteamNetworkingSocketsDebugOutputType_Msg, "busy");
+    };
+    std::thread emitters[]{std::thread(emit), std::thread(emit), std::thread(emit)};
+    for (int round = 0; round < Rounds || debugCallbackCalls < MinCalls; ++round)
+    {
+        debugCallbackRegistered[0] = true;
+        assert(SB_OK == SteamBridge_NetworkingSetDebugOutput(k_ESteamNetworkingSocketsDebugOutputType_Msg, OnRegisteredDebug<0>));
+        std::this_thread::yield();
+        debugCallbackRegistered[1] = true;
+        assert(SB_OK == SteamBridge_NetworkingSetDebugOutput(k_ESteamNetworkingSocketsDebugOutputType_Msg, OnRegisteredDebug<1>));
+        debugCallbackRegistered[0] = false;
+        std::this_thread::yield();
+        assert(SB_OK == SteamBridge_NetworkingSetDebugOutput(k_ESteamNetworkingSocketsDebugOutputType_None, nullptr));
+        debugCallbackRegistered[1] = false;
+    }
+    stopEmitting = true;
+    for (auto& emitter : emitters)
+        emitter.join();
+}
+void NetworkingDebugCallback(const char* fixture)
+{
+    // Without a session nothing can be forwarded, but removing the callback still succeeds.
+    assert(SB_UNAVAILABLE == SteamBridge_NetworkingSetDebugOutput(k_ESteamNetworkingSocketsDebugOutputType_Msg, OnDebug));
+    assert(SB_OK == SteamBridge_NetworkingSetDebugOutput(k_ESteamNetworkingSocketsDebugOutputType_None, nullptr));
+
+    assert(SB_OK == SteamBridge_HostInit(fixture, 1));
+    CheckWaitsForDebugCallback([] { assert(SB_OK == SteamBridge_NetworkingSetDebugOutput(k_ESteamNetworkingSocketsDebugOutputType_None, nullptr)); });
+    CheckWaitsForDebugCallback([] { assert(SB_OK == SteamBridge_NetworkingSetDebugOutput(k_ESteamNetworkingSocketsDebugOutputType_Msg, OnDebug)); });
+    // A failed replacement keeps the callback; removing it ignores the level.
+    assert(SB_INVALID_ARGUMENT == SteamBridge_NetworkingSetDebugOutput(k_ESteamNetworkingSocketsDebugOutputType_None - 1, OnSlowDebug));
+    assert(emitDebug(k_ESteamNetworkingSocketsDebugOutputType_Msg, "kept") && !std::strcmp("kept", debugOutput.text));
+    assert(SB_OK == SteamBridge_NetworkingSetDebugOutput(k_ESteamNetworkingSocketsDebugOutputType_None - 1, nullptr));
+    assert(!emitDebug(k_ESteamNetworkingSocketsDebugOutputType_Msg, "off"));
+    DebugCallbackChanges();
+    // The client's session forwards the diagnostics, so the game server's shutdown keeps them.
+    assert(SB_OK == SteamBridge_ServerInit(0, 27015, 27015, SB_SERVER_MODE_SECURE, "1.0"));
+    assert(SB_OK == SteamBridge_NetworkingSetDebugOutput(k_ESteamNetworkingSocketsDebugOutputType_Msg, OnDebug));
+    SteamBridge_ServerShutdown();
+    assert(emitDebug(k_ESteamNetworkingSocketsDebugOutputType_Msg, "client") && !std::strcmp("client", debugOutput.text));
+    CheckWaitsForDebugCallback(SteamBridge_HostShutdown);
+    assert(!emitDebug(k_ESteamNetworkingSocketsDebugOutputType_Msg, "off"));
+
+    // Without a client the game server's session forwards them.
+    assert(SB_OK == SteamBridge_HostInit(fixture, 0));
+    assert(SB_OK == SteamBridge_ServerInit(0, 27015, 27015, SB_SERVER_MODE_SECURE, "1.0"));
+    CheckWaitsForDebugCallback(SteamBridge_ServerShutdown);
+    assert(!emitDebug(k_ESteamNetworkingSocketsDebugOutputType_Msg, "off"));
+    assert(SB_OK == SteamBridge_NetworkingSetDebugOutput(k_ESteamNetworkingSocketsDebugOutputType_None, nullptr));
+    SteamBridge_HostShutdown();
+}
+
 int main(int argc, char** argv)
 {
     assert(argc == 3);
@@ -921,6 +1018,7 @@ int main(int argc, char** argv)
     DedicatedServer(argv[1]);
     ClientSessionTickets(argv[1]);
     ServerAuthSessions(argv[1]);
+    NetworkingDebugCallback(argv[1]);
     Breakpad(argv[1]);
     platform::UnloadRuntime(module);
     assert(IsLoaded(reinterpret_cast<const void*>(mock::stat)));
