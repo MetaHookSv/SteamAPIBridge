@@ -114,7 +114,9 @@ send, receive and cleanup may run on any thread while the port exists, and the n
 diagnostics callback may run on any thread. Replacing or removing the diagnostics callback,
 and the shutdown that ends its session, wait until it no longer runs; the consumer may then
 unload it. Registering one keeps the bridge itself loaded for the rest of the process. The
-diagnostics callback must not call the bridge. Any other callback
+diagnostics callback must not call Steam or the bridge, and the caller must not hold a lock
+that callback takes. The client, matchmaking and server callbacks stay registered across
+`SteamBridge_HostShutdown`; clear them before unloading the module they live in. These callbacks
 may call `SteamBridge_HostShutdown` or `SteamBridge_ServerShutdown`; the shutdown runs
 after the native dispatcher returns. `SteamBridge_HostShutdown` shuts down an active
 game server first. Plugin contexts may use the runtime that host mode loaded; destroy

@@ -1341,6 +1341,8 @@ extern "C"
         fakeIP.m_unIP       = ip;
         fakeIP.m_unPorts[0] = port;
     }
+    // The debug output function the bridge installed. Steam may still call one it read before it was removed.
+    S_API FSteamNetworkingSocketsDebugOutput S_CALLTYPE MockHostGetDebugOutput() { return debugOutput; }
     // Calls the debug output function the bridge installed; returns zero when none is.
     S_API int S_CALLTYPE MockHostEmitDebug(int level, const char* text)
     {

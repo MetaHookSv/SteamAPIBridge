@@ -352,12 +352,14 @@ extern "C"
     STEAMBRIDGE_API uint32_t STEAMBRIDGE_CALL SteamBridge_IsFakeIPv4(uint32_t ip);
     // Forwards SteamNetworkingSockets diagnostics up to level (ESteamNetworkingSocketsDebugOutputType
     // values). The callback may run on any thread, also while Steam holds its own locks, so it must not
-    // call Steam or the bridge. NULL stops forwarding and always succeeds, also without a session.
-    // Forwarding also ends when SteamBridge_HostShutdown runs, or SteamBridge_ServerShutdown in a host
-    // without a client session.
-    // Once this function or such a shutdown returns, the previous callback no longer runs and its
-    // module may be unloaded. Both wait for running callbacks, so the caller must not hold a lock the
-    // callback takes. Registering a callback keeps the bridge loaded for the rest of the process.
+    // call Steam or the bridge. NULL stops forwarding and always succeeds, whatever level is and also
+    // without a session. Any other call that fails keeps the previous callback.
+    // Forwarding belongs to the client session, or to the game server session when no client session
+    // provides Steam's networking utilities, and ends when that session shuts down. A shutdown
+    // requested by a host callback runs only after the native dispatcher returns.
+    // Once this function returns SB_OK, or that shutdown has run, the previous callback no longer runs
+    // and its module may be unloaded. Both wait for running callbacks, so the caller must not hold a
+    // lock the callback takes. Registering a callback keeps the bridge loaded for the rest of the process.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_NetworkingSetDebugOutput(int32_t level, SteamBridgeNetworkingDebugCallback callback);
 
     // SteamNetworkingSockets IP and P2P transport (ISteamNetworkingSockets), host mode. Call these

@@ -443,7 +443,9 @@ std::atomic<uint32_t> networkingDebugOutputsRunning{};
 
 void NetworkingDebugOutput(ESteamNetworkingSocketsDebugOutputType level, const char* message)
 {
-    // Counted before the callback is read, so ClearNetworkingDebugCallback either sees this thread or hides the callback from it.
+    // While the callback is being cleared, new messages must not keep the count above zero.
+    if (!networkingDebugCallback) return;
+    // Counted before the callback is read again, so ClearNetworkingDebugCallback either sees this thread or hides the callback from it.
     ++networkingDebugOutputsRunning;
     auto callback = networkingDebugCallback.load();
     if (callback && message)
@@ -1155,12 +1157,12 @@ SteamBridgeStatus SteamBridge_FakeUDPPortScheduleCleanup(SteamBridgeFakeUDPPortH
 uint32_t          SteamBridge_IsFakeIPv4(uint32_t ip) { return host.utils && host.utils->GetIPv4FakeIPType(ip) > k_ESteamNetworkingFakeIPType_NotFake; }
 SteamBridgeStatus SteamBridge_NetworkingSetDebugOutput(int32_t level, SteamBridgeNetworkingDebugCallback callback)
 {
-    if (level < k_ESteamNetworkingSocketsDebugOutputType_None || level > k_ESteamNetworkingSocketsDebugOutputType_Everything) return SB_INVALID_ARGUMENT;
     if (!callback)
     {
         StopNetworkingDebugOutput();
         return SB_OK;
     }
+    if (level < k_ESteamNetworkingSocketsDebugOutputType_None || level > k_ESteamNetworkingSocketsDebugOutputType_Everything) return SB_INVALID_ARGUMENT;
     if (!host.utils) return SB_UNAVAILABLE;
     // Steam does not say when its threads stop calling a function that was replaced or removed.
     if (!platform::PinBridge()) return SB_FAILED;

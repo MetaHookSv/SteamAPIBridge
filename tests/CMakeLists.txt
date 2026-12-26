@@ -47,6 +47,18 @@ add_dependencies(SteamBridgeSteamNetworkingSockets SteamBridgeMockHost)
 add_test(NAME SteamBridge.SteamNetworkingSockets COMMAND SteamBridgeSteamNetworkingSockets "$<TARGET_FILE:SteamBridgeMockHost>")
 add_test(NAME SteamBridge.Host COMMAND SteamBridgeHost "$<TARGET_FILE:SteamBridgeMockHost>" "${CMAKE_CURRENT_BINARY_DIR}/missing/${CMAKE_SHARED_LIBRARY_PREFIX}${steambridge_runtime_name}${CMAKE_SHARED_LIBRARY_SUFFIX}")
 
+# A diagnostics callback that is never released would otherwise block the test forever.
+set_tests_properties(SteamBridge.Host PROPERTIES TIMEOUT 60)
+# Loads the bridge at runtime, so that it can be unloaded.
+add_executable(SteamBridgeUnload Unload.cpp)
+target_compile_features(SteamBridgeUnload PRIVATE cxx_std_20)
+target_compile_options(SteamBridgeUnload PRIVATE ${steambridge_test_options})
+target_include_directories(SteamBridgeUnload PRIVATE "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/src" "${STEAMSDK_SOURCE_PATH}")
+target_link_libraries(SteamBridgeUnload PRIVATE ${CMAKE_DL_LIBS})
+set_target_properties(SteamBridgeUnload PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${steambridge_test_bin}")
+add_dependencies(SteamBridgeUnload SteamAPIBridge SteamBridgeMockHost)
+add_test(NAME SteamBridge.Unload COMMAND SteamBridgeUnload "$<TARGET_FILE:SteamAPIBridge>" "$<TARGET_FILE:SteamBridgeMockHost>")
+
 if(WIN32)
     # Plugin-mode fixtures find the runtime by its platform name.
     set(steambridge_mock_kinds Modern)
