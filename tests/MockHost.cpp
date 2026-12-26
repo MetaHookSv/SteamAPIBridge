@@ -4,6 +4,7 @@
 #include "MockHost.h"
 #include <steam/steamnetworkingfakeip.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -901,7 +902,8 @@ public:
 } clientSockets, serverSockets;
 
 // FakeIPs are 169.254.0.0/16, as Steam allocates them.
-FSteamNetworkingSocketsDebugOutput debugOutput;
+// Atomic because tests emit from other threads, as Steam does.
+std::atomic<FSteamNetworkingSocketsDebugOutput> debugOutput;
 // Global settings, which like Steam's belong to the process rather than to a session.
 std::map<int, int32> globalInt32Config;
 std::map<int, float> globalFloatConfig;
@@ -1342,8 +1344,9 @@ extern "C"
     // Calls the debug output function the bridge installed; returns zero when none is.
     S_API int S_CALLTYPE MockHostEmitDebug(int level, const char* text)
     {
-        if (!debugOutput) return 0;
-        debugOutput(ESteamNetworkingSocketsDebugOutputType(level), text);
+        auto function = debugOutput.load();
+        if (!function) return 0;
+        function(ESteamNetworkingSocketsDebugOutputType(level), text);
         return 1;
     }
 }

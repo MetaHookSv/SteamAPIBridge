@@ -436,6 +436,41 @@ void RetireServerQueries()
         return true;
     });
 }
+// Steam calls the debug output function without user data, so the consumer's callback is global.
+std::atomic<SteamBridgeNetworkingDebugCallback> networkingDebugCallback{};
+// Threads inside NetworkingDebugOutput, which may still use a callback they read earlier.
+std::atomic<uint32_t> networkingDebugOutputsRunning{};
+
+void NetworkingDebugOutput(ESteamNetworkingSocketsDebugOutputType level, const char* message)
+{
+    // Counted before the callback is read, so ClearNetworkingDebugCallback either sees this thread or hides the callback from it.
+    ++networkingDebugOutputsRunning;
+    auto callback = networkingDebugCallback.load();
+    if (callback && message)
+    {
+        // Exceptions must not cross the C callback boundary.
+        try
+        {
+            callback(int32_t(level), message);
+        }
+        catch (...)
+        {}
+    }
+    if (--networkingDebugOutputsRunning == 0) networkingDebugOutputsRunning.notify_all();
+}
+// Returns once no thread runs the previous callback. Steam may call the debug output function while
+// it holds its own locks, so that function never waits for this one.
+void ClearNetworkingDebugCallback()
+{
+    networkingDebugCallback = nullptr;
+    for (uint32_t running = networkingDebugOutputsRunning; running; running = networkingDebugOutputsRunning)
+        networkingDebugOutputsRunning.wait(running);
+}
+void StopNetworkingDebugOutput()
+{
+    if (host.utils) host.utils->SetDebugOutputFunction(k_ESteamNetworkingSocketsDebugOutputType_None, nullptr);
+    ClearNetworkingDebugCallback();
+}
 void ShutdownServer()
 {
     if (!host.server) return;
@@ -447,6 +482,7 @@ void ShutdownServer()
     host.serverSockets = nullptr;
     if (host.utilsFromServer)
     {
+        StopNetworkingDebugOutput();
         host.utils           = nullptr;
         host.utilsFromServer = false;
     }
@@ -469,6 +505,7 @@ void ShutdownHost()
     }
     RetireServerQueries();
     Unregister(host.clientCallbacks);
+    StopNetworkingDebugOutput();
     if (host.client) host.shutdown();
     platform::UnloadRuntime(host.module);
     auto clientFn        = host.clientFn;
@@ -511,20 +548,6 @@ SteamNetworkingIPAddr IPv4(uint32_t ip, uint16_t port)
     SteamNetworkingIPAddr address;
     address.SetIPv4(ip, port);
     return address;
-}
-// Steam calls the debug output function without user data, so the consumer's callback is global.
-std::atomic<SteamBridgeNetworkingDebugCallback> networkingDebugOutput{};
-void                                            NetworkingDebugOutput(ESteamNetworkingSocketsDebugOutputType level, const char* message)
-{
-    auto callback = networkingDebugOutput.load();
-    if (!callback || !message) return;
-    // Exceptions must not cross the C callback boundary.
-    try
-    {
-        callback(int32_t(level), message);
-    }
-    catch (...)
-    {}
 }
 } // namespace
 
@@ -1133,9 +1156,17 @@ uint32_t          SteamBridge_IsFakeIPv4(uint32_t ip) { return host.utils && hos
 SteamBridgeStatus SteamBridge_NetworkingSetDebugOutput(int32_t level, SteamBridgeNetworkingDebugCallback callback)
 {
     if (level < k_ESteamNetworkingSocketsDebugOutputType_None || level > k_ESteamNetworkingSocketsDebugOutputType_Everything) return SB_INVALID_ARGUMENT;
+    if (!callback)
+    {
+        StopNetworkingDebugOutput();
+        return SB_OK;
+    }
     if (!host.utils) return SB_UNAVAILABLE;
-    networkingDebugOutput = callback;
-    host.utils->SetDebugOutputFunction(callback ? ESteamNetworkingSocketsDebugOutputType(level) : k_ESteamNetworkingSocketsDebugOutputType_None, callback ? NetworkingDebugOutput : nullptr);
+    // Steam does not say when its threads stop calling a function that was replaced or removed.
+    if (!platform::PinBridge()) return SB_FAILED;
+    ClearNetworkingDebugCallback();
+    networkingDebugCallback = callback;
+    host.utils->SetDebugOutputFunction(ESteamNetworkingSocketsDebugOutputType(level), NetworkingDebugOutput);
     return SB_OK;
 }
 
