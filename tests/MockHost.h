@@ -54,6 +54,7 @@ struct MockHostForwardedData
     uint64_t endedSteamID;
     int      sessionsEnded;
     // Server list requests (the SB_SERVER_LIST_* kind), their first filter and the calls made on them.
+    int      serverLookups003, serverLookups002;
     int      listKind;
     uint32_t listAppID;
     uint32_t listFilters;
@@ -112,6 +113,13 @@ constexpr uint32_t MockRelayPOP       = 0x667261;
 constexpr uint32_t MockRemotePOP      = 0x736561;
 constexpr uint32_t MockDirectPeerIPv4 = 0xc6336407;
 constexpr uint16_t MockDirectPeerPort = 27015;
+// Server browser interfaces offered to the next host session.
+enum
+{
+    MOCK_SERVERS_BOTH,
+    MOCK_SERVERS_ONLY_002,
+    MOCK_SERVERS_NONE
+};
 // Answers MockHostServerListAnswer, MockHostPingAnswer and MockHostPlayersAnswer queue for the next
 // client dispatch, as Steam answers ISteamMatchmakingServers requests in SteamAPI_RunCallbacks.
 enum

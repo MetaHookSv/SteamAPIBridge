@@ -87,13 +87,16 @@ only uses the game server functions.
   channel, accepting and closing sessions, for games whose released versions speak nothing
   else. It does not reach FakeIPs or SteamNetworkingSockets, and can be used beside them.
   A received packet that does not fit is dropped and described.
-* Server browsing (client, MatchMakingServers003): Internet, LAN, friends, favorites,
-  history and spectator server lists with key/value filters, server details, refresh and
-  cancellation, and ping and player queries. List requests are bridge handles and queries
-  bridge numbers; their answers reach the callback given to the request, copied out of
-  `gameserveritem_t`. A request released, or a query cancelled, from a callback answers no
-  more at once, and Steam releases or cancels it after the dispatcher returns. Client
-  shutdown releases and cancels the rest. Favorites and history (MatchMaking009): count,
+* Server browsing prefers `SteamMatchMakingServers003` and requests `SteamMatchMakingServers002`
+  if the first lookup fails. Both support Internet, LAN, friends, favorites, history and
+  spectator lists with key/value filters, server details, refresh and cancellation, and
+  ping and player queries. The fallback still requires the modern host exports above.
+  If neither interface is available, list and query creation return `SB_UNAVAILABLE`.
+  Lists use bridge handles and queries use bridge numbers. The bridge copies server
+  details and ping responses using the selected interface's record layout. Releasing a
+  request or cancelling a query from a callback stops further answers immediately.
+  The native operation runs after the dispatcher returns. Client shutdown releases
+  and cancels the rest. Favorites and history (MatchMaking009): count,
   add and remove. Friends018: a user's persona name, game, relationship and avatar image handles,
   and requests to download a user's name and avatar;
   Utils011: the size and RGBA pixels of those images; Apps009: VAC ban status.

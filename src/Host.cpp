@@ -5,6 +5,7 @@
 #include <steam/steam_gameserver.h>
 #include <steam/steamnetworkingfakeip.h>
 #include <SteamAPIBridge.h>
+#include "LegacyInterfaces.h"
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -53,21 +54,45 @@ constexpr char GameServerInterfaceVersions[] =
     STEAMUTILS_INTERFACE_VERSION "\0" STEAMNETWORKINGUTILS_INTERFACE_VERSION "\0" STEAMGAMESERVER_INTERFACE_VERSION "\0" STEAMGAMESERVERSTATS_INTERFACE_VERSION "\0" STEAMHTTP_INTERFACE_VERSION "\0" STEAMINVENTORY_INTERFACE_VERSION "\0" STEAMNETWORKING_INTERFACE_VERSION "\0" STEAMNETWORKINGMESSAGES_INTERFACE_VERSION "\0" STEAMNETWORKINGSOCKETS_INTERFACE_VERSION "\0" STEAMUGC_INTERFACE_VERSION "\0"
                                  "\0";
 
+// Bind once per client session. Keep the native types distinct so the compiler selects the
+// right ping callback, server record and CancelServerQuery slot for each interface.
+struct ServerBrowser
+{
+    ISteamMatchmakingServers*      current{};
+    legacy::MatchmakingServers002* fallback{};
+
+    void Resolve(FindInterfaceFn findUser, HSteamUser user)
+    {
+        current = static_cast<ISteamMatchmakingServers*>(findUser(user, STEAMMATCHMAKINGSERVERS_INTERFACE_VERSION));
+        if (!current) fallback = static_cast<legacy::MatchmakingServers002*>(findUser(user, "SteamMatchMakingServers002"));
+    }
+
+    explicit operator bool() const { return current || fallback; }
+
+    // Only called for a supported browser or an outstanding request it created.
+    template <class F> auto Call(F fn) const
+    {
+        return current ? fn(*current) : fn(*fallback);
+    }
+};
+
 // A ping or player query; Steam answers it until it ends or is cancelled.
-struct ServerQuery final : ISteamMatchmakingPingResponse, ISteamMatchmakingPlayersResponse
+struct ServerQuery final : ISteamMatchmakingPingResponse, legacy::PingResponse002, ISteamMatchmakingPlayersResponse
 {
     uint32_t                   id{};
     HServerQuery               native = HSERVERQUERY_INVALID;
     SteamBridgeServersCallback callback{};
     void*                      user{};
     // ended: no more events. cancelled: Steam still has to cancel the native query.
-    bool ended{}, cancelled{};
-    void ServerResponded(gameserveritem_t& server) override;
-    void ServerFailedToRespond() override;
-    void AddPlayerToList(const char* name, int score, float seconds) override;
-    void PlayersFailedToRespond() override;
-    void PlayersRefreshComplete() override;
-    void Dispatch(uint32_t kind, SteamBridgeServersEvent& event, bool end);
+    bool                       ended{}, cancelled{};
+    void                       ServerResponded(gameserveritem_t& server) override;
+    void                       ServerResponded(legacy::ServerItem002& server) override;
+    template <class Item> void PingResponded(const Item& server);
+    void                       ServerFailedToRespond() override;
+    void                       AddPlayerToList(const char* name, int score, float seconds) override;
+    void                       PlayersFailedToRespond() override;
+    void                       PlayersRefreshComplete() override;
+    void                       Dispatch(uint32_t kind, SteamBridgeServersEvent& event, bool end);
 };
 
 struct HostCallback;
@@ -100,7 +125,7 @@ struct Host
     ISteamUtils*                   steamUtils{};
     ISteamApps*                    apps{};
     ISteamMatchmaking*             matchmaking{};
-    ISteamMatchmakingServers*      servers{};
+    ServerBrowser                  servers{};
     ISteamGameServer*              server{};
     bool                           client{};
     SteamBridgeClientCallback      clientFn{};
@@ -440,12 +465,12 @@ void RetireServerQueries()
     if (host.dispatchDepth) return;
     std::erase_if(host.serverLists, [](const std::unique_ptr<SteamBridgeServerList>& list) {
         if (!list->released) return false;
-        host.servers->ReleaseRequest(list->native);
+        host.servers.Call([&](auto& servers) { servers.ReleaseRequest(list->native); });
         return true;
     });
     std::erase_if(host.serverQueries, [](const std::unique_ptr<ServerQuery>& query) {
         if (!query->ended) return false;
-        if (query->cancelled) host.servers->CancelServerQuery(query->native);
+        if (query->cancelled) host.servers.Call([&](auto& servers) { servers.CancelServerQuery(query->native); });
         return true;
     });
 }
@@ -614,9 +639,9 @@ SteamBridgeStatus SteamBridge_HostInit(const char* runtimePath, uint32_t initial
             h.friends            = static_cast<ISteamFriends*>(h.findUser(steamUser, STEAMFRIENDS_INTERFACE_VERSION));
             h.apps               = static_cast<ISteamApps*>(h.findUser(steamUser, STEAMAPPS_INTERFACE_VERSION));
             h.matchmaking        = static_cast<ISteamMatchmaking*>(h.findUser(steamUser, STEAMMATCHMAKING_INTERFACE_VERSION));
-            h.servers            = static_cast<ISteamMatchmakingServers*>(h.findUser(steamUser, STEAMMATCHMAKINGSERVERS_INTERFACE_VERSION));
-            h.sockets            = static_cast<ISteamNetworkingSockets*>(h.findUser(steamUser, STEAMNETWORKINGSOCKETS_INTERFACE_VERSION));
-            h.legacyP2P          = static_cast<ISteamNetworking*>(h.findUser(steamUser, STEAMNETWORKING_INTERFACE_VERSION));
+            h.servers.Resolve(h.findUser, steamUser);
+            h.sockets   = static_cast<ISteamNetworkingSockets*>(h.findUser(steamUser, STEAMNETWORKINGSOCKETS_INTERFACE_VERSION));
+            h.legacyP2P = static_cast<ISteamNetworking*>(h.findUser(steamUser, STEAMNETWORKING_INTERFACE_VERSION));
             // The networking utilities are global, not per user (SteamNetworkingUtils_SteamAPI).
             h.utils = static_cast<ISteamNetworkingUtils*>(h.findUser(0, STEAMNETWORKINGUTILS_INTERFACE_VERSION));
             // So are the Steam utilities (SteamUtils).
@@ -1229,7 +1254,7 @@ SteamBridgeStatus SteamBridge_NetworkingSetDebugOutput(int32_t level, SteamBridg
 
 namespace
 {
-void CopyServer(SteamBridgeServerItem& item, const gameserveritem_t& server)
+template <class Item> void CopyServer(SteamBridgeServerItem& item, const Item& server)
 {
     item                       = {};
     item.ip                    = server.m_NetAdr.GetIP();
@@ -1263,7 +1288,7 @@ template <class F> SteamBridgeStatus ServerList(SteamBridgeServerListHandle requ
 {
     SteamBridgeServerList* list = FindServerList(request);
     if (!list) return SB_INVALID_ARGUMENT;
-    fn(*host.servers, list->native);
+    host.servers.Call([&](auto& servers) { fn(servers, list->native); });
     return SB_OK;
 }
 void EraseServerList(SteamBridgeServerList* list)
@@ -1299,7 +1324,7 @@ template <class Start> SteamBridgeStatus StartServerQuery(SteamBridgeServersCall
     owned->id       = host.lastServerQuery;
     owned->callback = callback;
     owned->user     = user;
-    owned->native   = start(*owned);
+    owned->native   = host.servers.Call([&](auto& servers) { return start(servers, *owned); });
     if (owned->native == HSERVERQUERY_INVALID)
     {
         // A query that never started has nothing to cancel.
@@ -1342,12 +1367,14 @@ void ServerQuery::Dispatch(uint32_t kind, SteamBridgeServersEvent& event, bool e
     event.query = id;
     HostCallback::Dispatch(callback, user, &event);
 }
-void ServerQuery::ServerResponded(gameserveritem_t& server)
+template <class Item> void ServerQuery::PingResponded(const Item& server)
 {
     SteamBridgeServersEvent event{};
     CopyServer(event.server, server);
     Dispatch(SB_SERVERS_PING_RESPONDED, event, true);
 }
+void ServerQuery::ServerResponded(gameserveritem_t& server) { PingResponded(server); }
+void ServerQuery::ServerResponded(legacy::ServerItem002& server) { PingResponded(server); }
 void ServerQuery::ServerFailedToRespond()
 {
     SteamBridgeServersEvent event{};
@@ -1397,19 +1424,19 @@ SteamBridgeStatus SteamBridge_ServersRequestList(int32_t kind, uint32_t appID, c
     list->callback = callback;
     list->user     = user;
     // Steam reads the filters as an array through the pointer that ppchFilters points to.
-    MatchMakingKeyValuePair_t* first   = pairs.data();
-    uint32                     count   = uint32(pairs.size());
-    ISteamMatchmakingServers&  servers = *host.servers;
-    HServerListRequest         native{};
-    switch (kind)
-    {
-        case SB_SERVER_LIST_INTERNET: native = servers.RequestInternetServerList(appID, &first, count, list); break;
-        case SB_SERVER_LIST_LAN: native = servers.RequestLANServerList(appID, list); break;
-        case SB_SERVER_LIST_FRIENDS: native = servers.RequestFriendsServerList(appID, &first, count, list); break;
-        case SB_SERVER_LIST_FAVORITES: native = servers.RequestFavoritesServerList(appID, &first, count, list); break;
-        case SB_SERVER_LIST_HISTORY: native = servers.RequestHistoryServerList(appID, &first, count, list); break;
-        default: native = servers.RequestSpectatorServerList(appID, &first, count, list); break;
-    }
+    MatchMakingKeyValuePair_t* first  = pairs.data();
+    uint32                     count  = uint32(pairs.size());
+    HServerListRequest         native = host.servers.Call([&](auto& servers) {
+        switch (kind)
+        {
+            case SB_SERVER_LIST_INTERNET: return servers.RequestInternetServerList(appID, &first, count, list);
+            case SB_SERVER_LIST_LAN: return servers.RequestLANServerList(appID, list);
+            case SB_SERVER_LIST_FRIENDS: return servers.RequestFriendsServerList(appID, &first, count, list);
+            case SB_SERVER_LIST_FAVORITES: return servers.RequestFavoritesServerList(appID, &first, count, list);
+            case SB_SERVER_LIST_HISTORY: return servers.RequestHistoryServerList(appID, &first, count, list);
+            default: return servers.RequestSpectatorServerList(appID, &first, count, list);
+        }
+    });
     if (!native)
     {
         EraseServerList(list);
@@ -1432,36 +1459,38 @@ SteamBridgeStatus SteamBridge_ServersGetDetails(SteamBridgeServerListHandle requ
     *server                     = {};
     SteamBridgeServerList* list = FindServerList(request);
     if (!list) return SB_INVALID_ARGUMENT;
-    gameserveritem_t* details = host.servers->GetServerDetails(list->native, index);
-    if (!details) return SB_FAILED;
-    CopyServer(*server, *details);
-    return SB_OK;
+    return host.servers.Call([&](auto& servers) {
+        auto* details = servers.GetServerDetails(list->native, index);
+        if (!details) return SB_FAILED;
+        CopyServer(*server, *details);
+        return SB_OK;
+    });
 }
 SteamBridgeStatus SteamBridge_ServersCancelQuery(SteamBridgeServerListHandle request)
 {
-    return ServerList(request, [](ISteamMatchmakingServers& servers, HServerListRequest native) { servers.CancelQuery(native); });
+    return ServerList(request, [](auto& servers, HServerListRequest native) { servers.CancelQuery(native); });
 }
 SteamBridgeStatus SteamBridge_ServersRefreshQuery(SteamBridgeServerListHandle request)
 {
-    return ServerList(request, [](ISteamMatchmakingServers& servers, HServerListRequest native) { servers.RefreshQuery(native); });
+    return ServerList(request, [](auto& servers, HServerListRequest native) { servers.RefreshQuery(native); });
 }
 SteamBridgeStatus SteamBridge_ServersRefreshServer(SteamBridgeServerListHandle request, int32_t index)
 {
-    return ServerList(request, [&](ISteamMatchmakingServers& servers, HServerListRequest native) { servers.RefreshServer(native, index); });
+    return ServerList(request, [&](auto& servers, HServerListRequest native) { servers.RefreshServer(native, index); });
 }
 SteamBridgeStatus SteamBridge_ServersIsRefreshing(SteamBridgeServerListHandle request, uint32_t* refreshing)
 {
     if (!refreshing) return SB_INVALID_ARGUMENT;
     *refreshing = 0;
-    return ServerList(request, [&](ISteamMatchmakingServers& servers, HServerListRequest native) { *refreshing = servers.IsRefreshing(native); });
+    return ServerList(request, [&](auto& servers, HServerListRequest native) { *refreshing = servers.IsRefreshing(native); });
 }
 SteamBridgeStatus SteamBridge_ServersPing(uint32_t ip, uint16_t port, SteamBridgeServersCallback callback, void* user, uint32_t* query)
 {
-    return StartServerQuery(callback, user, query, [&](ServerQuery& owned) { return host.servers->PingServer(ip, port, &owned); });
+    return StartServerQuery(callback, user, query, [&](auto& servers, ServerQuery& owned) { return servers.PingServer(ip, port, &owned); });
 }
 SteamBridgeStatus SteamBridge_ServersPlayerDetails(uint32_t ip, uint16_t port, SteamBridgeServersCallback callback, void* user, uint32_t* query)
 {
-    return StartServerQuery(callback, user, query, [&](ServerQuery& owned) { return host.servers->PlayerDetails(ip, port, &owned); });
+    return StartServerQuery(callback, user, query, [&](auto& servers, ServerQuery& owned) { return servers.PlayerDetails(ip, port, &owned); });
 }
 void SteamBridge_ServersCancelServerQuery(uint32_t query)
 {

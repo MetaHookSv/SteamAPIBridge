@@ -8,6 +8,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstring>
+#include <initializer_list>
 #include <thread>
 
 using SetIntFn     = void(S_CALLTYPE*)(int);
@@ -34,7 +35,7 @@ SetFakeIPFn  setFakeIP;
 EmitDebugFn  emitDebug;
 SetAppsFn    setApps;
 SetTextFn    setLaunchCommandLine;
-SetIntFn     setFriends, pingAnswer, playersAnswer;
+SetIntFn     setFriends, setServerInterfaces, pingAnswer, playersAnswer;
 SetDetailsFn setServerDetails;
 AnswerFn     listAnswer;
 
@@ -448,8 +449,24 @@ void Apps(const char* mock)
     setApps(0, nullptr, 0, 0);
     assert(!SteamBridge_HostIsActive());
 }
-void Servers(const char* mock)
+void ServersUnavailable(const char* mock)
 {
+    setServerInterfaces(MOCK_SERVERS_NONE);
+    assert(SB_OK == SteamBridge_HostInit(mock, 1));
+    assert(SteamBridge_HostIsClientActive());
+    assert(1 == forwarded()->serverLookups003 && 1 == forwarded()->serverLookups002);
+    ServersEvents               events;
+    SteamBridgeServerListHandle request{};
+    uint32_t                    query = 1;
+    assert(SB_UNAVAILABLE == SteamBridge_ServersRequestList(SB_SERVER_LIST_FAVORITES, 70, nullptr, 0, OnServers, &events, &request) && !request);
+    assert(SB_UNAVAILABLE == SteamBridge_ServersPing(0x0a000001, 27016, OnServers, &events, &query) && !query);
+    assert(SB_OK == SteamBridge_MatchmakingAddFavorite(70, 0x0a000001, 27015, 27016, k_unFavoriteFlagFavorite, 1234));
+    SteamBridge_HostShutdown();
+}
+
+void Servers(const char* mock, int interfaces)
+{
+    setServerInterfaces(interfaces);
     // Without a client there is no server browsing.
     ServersEvents               events;
     SteamBridgeServerListHandle request{};
@@ -467,6 +484,8 @@ void Servers(const char* mock)
     SteamBridge_HostSetClientCallback(OnClient, &clientEvents);
     assert(SB_OK == SteamBridge_HostInit(mock, 1));
 
+    assert(1 == forwarded()->serverLookups003);
+    assert((interfaces == MOCK_SERVERS_ONLY_002 ? 1 : 0) == forwarded()->serverLookups002);
     SteamBridgeServerFilter filters[] = {{"gamedir", "valve"}, {"secure", "1"}};
     SteamBridgeServerFilter missing[] = {{"gamedir", nullptr}};
     assert(SB_INVALID_ARGUMENT == SteamBridge_ServersRequestList(-1, 70, nullptr, 0, OnServers, &events, &request));
@@ -622,9 +641,29 @@ void Servers(const char* mock)
     assert(SB_OK == SteamBridge_AppsIsVACBanned(&banned) && banned);
     assert(SB_INVALID_ARGUMENT == SteamBridge_AppsIsVACBanned(nullptr));
 
+    // A nameless server uses its address. The last field of the shorter 002 record is the SteamID.
+    setServerDetails("", "boot_camp", 1);
+    assert(SB_OK == SteamBridge_ServersPing(0x0a000001, 27016, OnServers, &events, &query));
+    pingAnswer(1);
+    SteamBridge_HostRunCallbacks();
+    assert(SB_SERVERS_PING_RESPONDED == events.last.kind && query == events.last.query);
+    assert(!std::strcmp("10.0.0.1:27015", events.last.server.name) && MockGameServerSteamID == events.last.server.steamID);
+    assert(SB_OK == SteamBridge_ServersPing(0x0a000001, 27016, OnServers, &events, &query));
+    pingAnswer(0);
+    SteamBridge_HostRunCallbacks();
+    assert(SB_SERVERS_PING_FAILED == events.last.kind && query == events.last.query);
+
+    for (int kind : {SB_SERVER_LIST_FAVORITES, SB_SERVER_LIST_FRIENDS, SB_SERVER_LIST_SPECTATOR})
+    {
+        assert(SB_OK == SteamBridge_ServersRequestList(kind, 70, filters, 2, OnServers, &events, &request));
+        assert(kind == forwarded()->listKind && 2 == forwarded()->listFilters);
+        SteamBridge_ServersReleaseRequest(request);
+    }
+
     // Host shutdown releases the remaining requests and cancels the running queries.
     int released = forwarded()->listsReleased, cancelled = forwarded()->queriesCancelled;
     assert(SB_OK == SteamBridge_ServersRequestList(SB_SERVER_LIST_HISTORY, 70, nullptr, 0, OnServers, &events, &request));
+    assert(SB_SERVER_LIST_HISTORY == forwarded()->listKind);
     assert(SB_OK == SteamBridge_ServersPing(0x0a000001, 27016, OnServers, &events, &query));
     SteamBridge_HostShutdown();
     assert(released + 1 == forwarded()->listsReleased && cancelled + 1 == forwarded()->queriesCancelled);
@@ -1062,6 +1101,7 @@ int main(int argc, char** argv)
     mock::setApps              = platform::Resolve<SetAppsFn>(module, "MockHostSetApps");
     mock::setLaunchCommandLine = platform::Resolve<SetTextFn>(module, "MockHostSetLaunchCommandLine");
     mock::setFriends           = platform::Resolve<SetIntFn>(module, "MockHostSetFriends");
+    mock::setServerInterfaces  = platform::Resolve<SetIntFn>(module, "MockHostSetServerInterfaces");
     mock::setServerDetails     = platform::Resolve<SetDetailsFn>(module, "MockHostSetServerDetails");
     mock::listAnswer           = platform::Resolve<AnswerFn>(module, "MockHostServerListAnswer");
     mock::pingAnswer           = platform::Resolve<SetIntFn>(module, "MockHostPingAnswer");
@@ -1070,12 +1110,14 @@ int main(int argc, char** argv)
     mock::setBeginAuthSession  = platform::Resolve<SetIntFn>(module, "MockHostSetBeginAuthSession");
     assert(mock::failInit && mock::voiceResult && mock::stat && mock::getForwarded && mock::queue);
     assert(mock::queueFake && mock::setFakeIP && mock::emitDebug && mock::setApps && mock::setLaunchCommandLine);
-    assert(mock::setFriends && mock::setServerDetails && mock::listAnswer && mock::pingAnswer && mock::playersAnswer);
+    assert(mock::setFriends && mock::setServerInterfaces && mock::setServerDetails && mock::listAnswer && mock::pingAnswer && mock::playersAnswer);
     assert(mock::setAuthTicket && mock::setBeginAuthSession);
     Unavailable(argv[2]);
     Client(argv[1]);
     Apps(argv[1]);
-    Servers(argv[1]);
+    Servers(argv[1], MOCK_SERVERS_BOTH);
+    Servers(argv[1], MOCK_SERVERS_ONLY_002);
+    ServersUnavailable(argv[1]);
     DedicatedServer(argv[1]);
     ClientSessionTickets(argv[1]);
     ServerAuthSessions(argv[1]);
