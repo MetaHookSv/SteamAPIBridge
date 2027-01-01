@@ -15,6 +15,7 @@ using StatFn       = int(S_CALLTYPE*)(int);
 using ForwardedFn  = const void*(S_CALLTYPE*)();
 using QueueFn      = void(S_CALLTYPE*)(int, int, const void*, int);
 using QueueFakeFn  = void(S_CALLTYPE*)(int, uint32_t, uint16_t, int);
+using QueueP2PFn   = void(S_CALLTYPE*)(uint64_t, int, int);
 using SetFakeIPFn  = void(S_CALLTYPE*)(int, uint32_t, uint16_t);
 using EmitDebugFn  = int(S_CALLTYPE*)(int, const char*);
 using SetAppsFn    = void(S_CALLTYPE*)(int, const char*, int, int);
@@ -28,6 +29,7 @@ StatFn       stat;
 ForwardedFn  getForwarded;
 QueueFn      queue;
 QueueFakeFn  queueFake;
+QueueP2PFn   queueP2P;
 SetFakeIPFn  setFakeIP;
 EmitDebugFn  emitDebug;
 SetAppsFn    setApps;
@@ -125,6 +127,56 @@ void STEAMBRIDGE_CALL OnMatchmaking(void* user, const SteamBridgeMatchmakingEven
 }
 template <class T> void Queue(const T& payload, bool gameServer) { queue(T::k_iCallback, gameServer, &payload, int(sizeof(T))); }
 
+constexpr uint64_t P2PUser = 76561198000000004;
+
+// Legacy P2P packets and session events of the client session.
+void LegacyP2P(const ClientEvents& events)
+{
+    assert(SteamBridge_P2PIsAvailable());
+    char data[SB_P2P_MAX_UNRELIABLE_BYTES + 1]{};
+    assert(SB_OK == SteamBridge_P2PSend(P2PUser, data, SB_P2P_MAX_UNRELIABLE_BYTES, SB_P2P_SEND_UNRELIABLE, 1));
+    assert(P2PUser == forwarded()->p2pSendSteamID && SB_P2P_MAX_UNRELIABLE_BYTES == forwarded()->p2pSendBytes);
+    assert(k_EP2PSendUnreliable == forwarded()->p2pSendType && 1 == forwarded()->p2pSendChannel);
+    assert(SB_FAILED == SteamBridge_P2PSend(P2PUser, data, sizeof(data), SB_P2P_SEND_UNRELIABLE, 0));
+    assert(SB_OK == SteamBridge_P2PSend(P2PUser, data, sizeof(data), SB_P2P_SEND_RELIABLE, 0));
+    assert(k_EP2PSendReliable == forwarded()->p2pSendType);
+    assert(SB_INVALID_ARGUMENT == SteamBridge_P2PSend(0, data, 1, SB_P2P_SEND_UNRELIABLE, 0));
+    assert(SB_INVALID_ARGUMENT == SteamBridge_P2PSend(P2PUser, data, 1, 1, 0));
+
+    // Channels are separate, and a packet that does not fit is dropped without losing the next one.
+    SteamBridgeP2PMessage message{};
+    queueP2P(P2PUser, 1, 4);
+    queueP2P(P2PUser, 0, 9);
+    queueP2P(P2PUser, 0, 8);
+    char received[8]{};
+    assert(SB_OK == SteamBridge_P2PReceive(0, received, sizeof(received), &message));
+    assert(SB_P2P_TOO_LARGE == message.kind && 9 == message.bytes && P2PUser == message.steamID && 0 == received[0]);
+    assert(SB_OK == SteamBridge_P2PReceive(0, received, sizeof(received), &message));
+    assert(SB_P2P_MESSAGE == message.kind && 8 == message.bytes && P2PUser == message.steamID && 'p' == received[7]);
+    assert(SB_OK == SteamBridge_P2PReceive(0, received, sizeof(received), &message));
+    assert(SB_P2P_NONE == message.kind && 0 == message.bytes && 0 == message.steamID);
+    assert(SB_OK == SteamBridge_P2PReceive(1, received, sizeof(received), &message) && 4 == message.bytes);
+
+    const int           before = events.count;
+    P2PSessionRequest_t request{};
+    request.m_steamIDRemote = CSteamID(uint64(P2PUser));
+    Queue(request, false);
+    SteamBridge_HostRunCallbacks();
+    assert(before + 1 == events.count && SB_CLIENT_P2P_SESSION_REQUEST == events.last.kind && P2PUser == events.last.friendSteamID);
+    // The bridge leaves the answer to the host.
+    assert(0 == forwarded()->p2pAcceptedSteamID);
+    assert(SB_OK == SteamBridge_P2PAcceptSession(P2PUser) && P2PUser == forwarded()->p2pAcceptedSteamID);
+    P2PSessionConnectFail_t fail{};
+    fail.m_steamIDRemote    = CSteamID(uint64(P2PUser));
+    fail.m_eP2PSessionError = k_EP2PSessionErrorTimeout;
+    Queue(fail, false);
+    SteamBridge_HostRunCallbacks();
+    assert(before + 2 == events.count && SB_CLIENT_P2P_SESSION_FAIL == events.last.kind);
+    assert(P2PUser == events.last.friendSteamID && k_EP2PSessionErrorTimeout == events.last.result);
+    assert(SB_OK == SteamBridge_P2PCloseSession(P2PUser) && P2PUser == forwarded()->p2pClosedSteamID);
+    assert(SB_INVALID_ARGUMENT == SteamBridge_P2PAcceptSession(0) && SB_INVALID_ARGUMENT == SteamBridge_P2PCloseSession(0));
+}
+
 void Unavailable(const char* missing)
 {
     assert(SB_UNAVAILABLE == SteamBridge_HostInit(missing, 1));
@@ -147,6 +199,11 @@ void Unavailable(const char* missing)
     assert(0 == launch[0] && 0 == launchBytes);
     assert(SB_UNAVAILABLE == SteamBridge_HostUseBreakpadCrashHandler(missing, "1", "Oct  7 2024", "19:00:27", 0));
     assert(SB_UNAVAILABLE == SteamBridge_HostSetBreakpadAppID(70));
+    SteamBridgeP2PMessage message{};
+    assert(!SteamBridge_P2PIsAvailable());
+    assert(SB_UNAVAILABLE == SteamBridge_P2PSend(P2PUser, "data", 4, SB_P2P_SEND_UNRELIABLE, 0));
+    assert(SB_UNAVAILABLE == SteamBridge_P2PReceive(0, ticket, sizeof(ticket), &message));
+    assert(SB_UNAVAILABLE == SteamBridge_P2PAcceptSession(P2PUser) && SB_UNAVAILABLE == SteamBridge_P2PCloseSession(P2PUser));
     SteamBridge_HostRunCallbacks();
     SteamBridge_HostShutdown();
 }
@@ -196,7 +253,7 @@ void Client(const char* mock)
     assert(SB_OK == SteamBridge_HostInit(mock, 1));
     assert(SB_INVALID_ARGUMENT == SteamBridge_HostInit(mock, 1));
     assert(SteamBridge_HostIsActive() && SteamBridge_HostIsClientActive());
-    assert(10 == mock::stat(MOCK_HOST_CALLBACKS));
+    assert(12 == mock::stat(MOCK_HOST_CALLBACKS));
 
     char     ticket[8]{};
     uint32_t size{};
@@ -293,6 +350,9 @@ void Client(const char* mock)
     assert(1 == forwarded()->portsDestroyed);
     // A port left open is destroyed with the client session.
     assert(SB_OK == SteamBridge_FakeUDPPortCreate(0, -1, &port));
+
+    LegacyP2P(events);
+    events.count = 0;
 
     ClientGameServerDeny_t deny{};
     deny.m_unGameServerIP   = 0x7f000001;
@@ -996,6 +1056,7 @@ int main(int argc, char** argv)
     mock::getForwarded         = platform::Resolve<ForwardedFn>(module, "MockHostForwarded");
     mock::queue                = platform::Resolve<QueueFn>(module, "MockHostQueue");
     mock::queueFake            = platform::Resolve<QueueFakeFn>(module, "MockHostQueueFakeMessage");
+    mock::queueP2P             = platform::Resolve<QueueP2PFn>(module, "MockHostQueueP2PPacket");
     mock::setFakeIP            = platform::Resolve<SetFakeIPFn>(module, "MockHostSetFakeIP");
     mock::emitDebug            = platform::Resolve<EmitDebugFn>(module, "MockHostEmitDebug");
     mock::setApps              = platform::Resolve<SetAppsFn>(module, "MockHostSetApps");

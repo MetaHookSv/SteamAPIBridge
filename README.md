@@ -83,6 +83,10 @@ only uses the game server functions.
   are bridge handles; a session's shutdown destroys the ports it still holds. Received
   datagrams are copied out and released inside the bridge; one that does not fit, or does
   not come from an IP address, is dropped and described.
+* Legacy P2P packets (client, SteamNetworking006, which Steam deprecated): send, receive per
+  channel, accepting and closing sessions, for games whose released versions speak nothing
+  else. It does not reach FakeIPs or SteamNetworkingSockets, and can be used beside them.
+  A received packet that does not fit is dropped and described.
 * Server browsing (client, MatchMakingServers003): Internet, LAN, friends, favorites,
   history and spectator server lists with key/value filters, server details, refresh and
   cancellation, and ping and player queries. List requests are bridge handles and queries
@@ -94,7 +98,8 @@ only uses the game server functions.
   and requests to download a user's name and avatar;
   Utils011: the size and RGBA pixels of those images; Apps009: VAC ban status.
 * Events: ClientGameServerDeny, GameServerChangeRequested, GameOverlayActivated,
-  NewUrlLaunchParameters, GameRichPresenceJoinRequested and GetAuthSessionTicketResponse
+  NewUrlLaunchParameters, GameRichPresenceJoinRequested, GetAuthSessionTicketResponse,
+  P2PSessionRequest and P2PSessionConnectFail
   reach the client callback during `SteamBridge_HostRunCallbacks`, and FavoritesListChanged
   and PersonaStateChange the separate matchmaking callback; SteamServersConnected,
   SteamServerConnectFailure, GSPolicyResponse, GSClientApprove/Deny/Kick,
@@ -110,7 +115,8 @@ only uses the game server functions.
   is already loaded and never loads one.
 
 Host functions are not thread-safe; call them from the host's main thread. FakeIP port
-send, receive and cleanup may run on any thread while the port exists, and the networking
+send, receive and cleanup may run on any thread while the port exists, as may legacy P2P
+send and receive while the client session exists (one receiver per channel), and the networking
 diagnostics callback may run on any thread. Replacing or removing the diagnostics callback,
 and the shutdown that ends its session, wait until it no longer runs; the consumer may then
 unload it. Registering one keeps the bridge itself loaded for the rest of the process. The

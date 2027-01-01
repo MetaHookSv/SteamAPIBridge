@@ -110,7 +110,9 @@ extern "C"
         SB_CLIENT_OVERLAY                   = 3,
         SB_CLIENT_NEW_URL_LAUNCH_PARAMETERS = 4,
         SB_CLIENT_RICH_PRESENCE_JOIN        = 5,
-        SB_CLIENT_AUTH_TICKET_RESPONSE      = 6
+        SB_CLIENT_AUTH_TICKET_RESPONSE      = 6,
+        SB_CLIENT_P2P_SESSION_REQUEST       = 7,
+        SB_CLIENT_P2P_SESSION_FAIL          = 8
     };
     enum
     {
@@ -141,6 +143,8 @@ extern "C"
     // friendSteamID and connect are copied from GameRichPresenceJoinRequested_t.
     // SB_CLIENT_AUTH_TICKET_RESPONSE sets authTicket, the SteamBridge_UserGetAuthSessionTicket
     // handle it answers, and result, the Steam EResult of GetAuthSessionTicketResponse_t.
+    // SB_CLIENT_P2P_SESSION_REQUEST and SB_CLIENT_P2P_SESSION_FAIL set friendSteamID to the remote
+    // user, who need not be a friend; the failure also sets result, the Steam EP2PSessionError.
     typedef struct SteamBridgeClientEvent
     {
         uint32_t kind;
@@ -350,6 +354,46 @@ extern "C"
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_FakeUDPPortScheduleCleanup(SteamBridgeFakeUDPPortHandle port, uint32_t ip, uint16_t remotePort);
     // Nonzero when ip is a global or local FakeIP.
     STEAMBRIDGE_API uint32_t STEAMBRIDGE_CALL SteamBridge_IsFakeIPv4(uint32_t ip);
+    // Legacy peer-to-peer packets between users (ISteamNetworking), host mode, client session only.
+    // Steam deprecated this interface; it is for games whose released versions speak nothing else.
+    // It reaches neither FakeIPs nor SteamNetworkingSockets, but one session can use all of them.
+    // Send and Receive may run on any thread while the client session exists, with at most one Receive
+    // per channel at a time; finish them before shutting the session down. Without the interface every
+    // call returns SB_UNAVAILABLE.
+    enum
+    {
+        SB_P2P_NONE      = 0,
+        SB_P2P_MESSAGE   = 1,
+        SB_P2P_TOO_LARGE = 2
+    };
+    // Values of Steamworks EP2PSend. Steam refuses unreliable packets above SB_P2P_MAX_UNRELIABLE_BYTES.
+    enum
+    {
+        SB_P2P_SEND_UNRELIABLE = 0,
+        SB_P2P_SEND_RELIABLE   = 2
+    };
+    enum
+    {
+        SB_P2P_MAX_UNRELIABLE_BYTES = 1200
+    };
+    // kind is an SB_P2P_* value. bytes is the packet size, also when it did not fit.
+    typedef struct SteamBridgeP2PMessage
+    {
+        uint64_t steamID;
+        uint32_t kind;
+        uint32_t bytes;
+    } SteamBridgeP2PMessage;
+    // Nonzero when the client session has the interface.
+    STEAMBRIDGE_API uint32_t STEAMBRIDGE_CALL SteamBridge_P2PIsAvailable(void);
+    // Sending to a user also accepts that user's session. SB_OK means Steam took the packet; a user
+    // that cannot be reached is reported later by SB_CLIENT_P2P_SESSION_FAIL.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_P2PSend(uint64_t steamID, const void* data, uint32_t bytes, int32_t sendType, int32_t channel);
+    // Takes at most one pending packet of channel. One that does not fit capacity is dropped and
+    // only described.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_P2PReceive(int32_t channel, void* data, uint32_t capacity, SteamBridgeP2PMessage* message);
+    // Accept answers SB_CLIENT_P2P_SESSION_REQUEST; ignoring the event refuses the user.
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_P2PAcceptSession(uint64_t steamID);
+    STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_P2PCloseSession(uint64_t steamID);
     // Forwards SteamNetworkingSockets diagnostics up to level (ESteamNetworkingSocketsDebugOutputType
     // values). The callback may run on any thread, also while Steam holds its own locks, so it must not
     // call Steam or the bridge. NULL stops forwarding and always succeeds, whatever level is and also
