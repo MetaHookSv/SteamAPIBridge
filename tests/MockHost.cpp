@@ -2,6 +2,7 @@
 // resolves, records forwarded arguments and dispatches queued callback payloads.
 #include "HostStubs.h"
 #include "MockHost.h"
+#include "../src/LegacyInterfaces.h"
 #include <steam/steamnetworkingfakeip.h>
 #include <algorithm>
 #include <atomic>
@@ -284,16 +285,16 @@ public:
 } matchmaking;
 
 // Requests and queries are numbered from 1; a request handle points at its number.
-class MatchmakingServers final : public StubMatchmakingServers
+template <class Base, class Item, class PingResponse> class MatchmakingServers final : public Base
 {
 public:
     std::deque<int>                      requests;
     ISteamMatchmakingServerListResponse* lastList{};
     HServerListRequest                   lastRequest{};
-    ISteamMatchmakingPingResponse*       lastPing{};
+    PingResponse*                        lastPing{};
     ISteamMatchmakingPlayersResponse*    lastPlayers{};
     HServerQuery                         lastQuery{};
-    gameserveritem_t                     details;
+    Item                                 details{};
     HServerListRequest                   Request(int kind, AppId_t appID, MatchMakingKeyValuePair_t** filters, uint32 count, ISteamMatchmakingServerListResponse* response)
     {
         forwarded.listKind    = kind;
@@ -302,8 +303,8 @@ public:
         // Steam reads the filters as an array through *filters.
         if (count)
         {
-            std::snprintf(forwarded.listFilterKey, sizeof(forwarded.listFilterKey), "%s", (*filters)[0].m_szKey);
-            std::snprintf(forwarded.listFilterValue, sizeof(forwarded.listFilterValue), "%s", (*filters)[count - 1].m_szValue);
+            std::snprintf(forwarded.listFilterKey, sizeof(forwarded.listFilterKey), "%.*s", int(sizeof(forwarded.listFilterKey) - 1), (*filters)[0].m_szKey);
+            std::snprintf(forwarded.listFilterValue, sizeof(forwarded.listFilterValue), "%.*s", int(sizeof(forwarded.listFilterValue) - 1), (*filters)[count - 1].m_szValue);
         }
         // App 0 has no servers to list.
         if (!appID) return nullptr;
@@ -324,19 +325,21 @@ public:
         ++forwarded.listsReleased;
         *static_cast<int*>(request) = 0;
     }
-    gameserveritem_t* GetServerDetails(HServerListRequest, int index) override { return index == 0 ? &details : nullptr; }
-    void              CancelQuery(HServerListRequest) override { ++forwarded.listCancels; }
-    void              RefreshQuery(HServerListRequest) override { ++forwarded.listRefreshes; }
-    bool              IsRefreshing(HServerListRequest) override { return true; }
-    void              RefreshServer(HServerListRequest, int index) override { forwarded.refreshedServer = index; }
-    HServerQuery      Query(uint32 ip, uint16 port)
+    Item*        GetServerDetails(HServerListRequest, int index) override { return index == 0 ? &details : nullptr; }
+    void         CancelQuery(HServerListRequest) override { ++forwarded.listCancels; }
+    void         RefreshQuery(HServerListRequest) override { ++forwarded.listRefreshes; }
+    bool         IsRefreshing(HServerListRequest) override { return true; }
+    void         RefreshServer(HServerListRequest, int index) override { forwarded.refreshedServer = index; }
+    int          GetServerCount(HServerListRequest) override { return 1; }
+    HServerQuery ServerRules(uint32, uint16, ISteamMatchmakingRulesResponse*) override { return HSERVERQUERY_INVALID; }
+    HServerQuery Query(uint32 ip, uint16 port)
     {
         forwarded.queryIP   = ip;
         forwarded.queryPort = port;
         // Port 0 cannot be queried.
         return port ? ++lastQuery : HSERVERQUERY_INVALID;
     }
-    HServerQuery PingServer(uint32 ip, uint16 port, ISteamMatchmakingPingResponse* response) override
+    HServerQuery PingServer(uint32 ip, uint16 port, PingResponse* response) override
     {
         lastPing = response;
         return Query(ip, port);
@@ -353,7 +356,18 @@ public:
         cancelled.push_back(query);
     }
     bool Answers(HServerQuery query) const { return std::find(cancelled.begin(), cancelled.end(), query) == cancelled.end(); }
-} matchmakingServers;
+};
+MatchmakingServers<StubMatchmakingServers, gameserveritem_t, ISteamMatchmakingPingResponse>       servers003;
+MatchmakingServers<legacy::MatchmakingServers002, legacy::ServerItem002, legacy::PingResponse002> servers002;
+int                                                                                               serverInterfaces = MOCK_SERVERS_BOTH;
+
+template <class F> void WithMockServers(F fn)
+{
+    if (serverInterfaces == MOCK_SERVERS_ONLY_002)
+        fn(servers002);
+    else
+        fn(servers003);
+}
 
 // MockHostSetFriends controls whether SteamFriends exists for the next client initialization.
 bool friendsAvailable;
@@ -1160,7 +1174,16 @@ extern "C"
         if (!std::strcmp(version, STEAMAPPS_INTERFACE_VERSION)) return appsAvailable ? &apps : nullptr;
         if (!std::strcmp(version, STEAMFRIENDS_INTERFACE_VERSION)) return friendsAvailable ? &friends : nullptr;
         if (!std::strcmp(version, STEAMMATCHMAKING_INTERFACE_VERSION)) return &matchmaking;
-        if (!std::strcmp(version, STEAMMATCHMAKINGSERVERS_INTERFACE_VERSION)) return &matchmakingServers;
+        if (!std::strcmp(version, "SteamMatchMakingServers003"))
+        {
+            ++forwarded.serverLookups003;
+            return serverInterfaces == MOCK_SERVERS_BOTH ? &servers003 : nullptr;
+        }
+        if (!std::strcmp(version, "SteamMatchMakingServers002"))
+        {
+            ++forwarded.serverLookups002;
+            return serverInterfaces == MOCK_SERVERS_NONE ? nullptr : &servers002;
+        }
         if (!std::strcmp(version, STEAMNETWORKINGSOCKETS_INTERFACE_VERSION)) return steamUser == 1 && snsInterfaces[0].sockets ? &clientSockets : nullptr;
         if (!std::strcmp(version, STEAMNETWORKING_INTERFACE_VERSION)) return steamUser == 1 ? &networking : nullptr;
         // The global utilities (user 0) exist once the client is initialized.
@@ -1300,60 +1323,77 @@ extern "C"
         std::snprintf(appsLaunchCommandLine, sizeof(appsLaunchCommandLine), "%s", commandLine ? commandLine : "");
     }
     S_API void S_CALLTYPE MockHostSetFriends(int available) { friendsAvailable = available != 0; }
+    S_API void S_CALLTYPE MockHostSetServerInterfaces(int interfaces)
+    {
+        serverInterfaces           = interfaces;
+        forwarded.serverLookups003 = forwarded.serverLookups002 = 0;
+        forwarded.listsReleased = forwarded.listCancels = forwarded.listRefreshes = forwarded.queriesCancelled = 0;
+    }
     // Sets the details of server 0 in every list.
     S_API void S_CALLTYPE MockHostSetServerDetails(const char* name, const char* map, int players)
     {
-        auto& details = matchmakingServers.details;
-        details       = gameserveritem_t();
-        details.m_NetAdr.Init(0x0a000001, 27016, 27015);
-        details.SetName(name);
-        std::snprintf(details.m_szMap, sizeof(details.m_szMap), "%s", map);
-        std::snprintf(details.m_szGameDir, sizeof(details.m_szGameDir), "valve");
-        details.m_nAppID      = 70;
-        details.m_nPlayers    = players;
-        details.m_nMaxPlayers = 32;
-        details.m_bSecure     = true;
-        details.m_steamID     = CSteamID(uint64(90000000000000042));
+        WithMockServers([&](auto& servers) {
+            auto& details = servers.details;
+            details       = {};
+            details.m_NetAdr.Init(0x0a000001, 27016, 27015);
+            if constexpr (requires { details.SetName(name); })
+                details.SetName(name);
+            else
+                std::snprintf(details.m_szServerName, sizeof(details.m_szServerName), "%s", name);
+            std::snprintf(details.m_szMap, sizeof(details.m_szMap), "%s", map);
+            std::snprintf(details.m_szGameDir, sizeof(details.m_szGameDir), "valve");
+            details.m_nAppID      = 70;
+            details.m_nPlayers    = players;
+            details.m_nMaxPlayers = 32;
+            details.m_bSecure     = true;
+            details.m_steamID     = CSteamID(uint64(MockGameServerSteamID));
+        });
     }
     // Queues an answer (MOCK_LIST_*) of the last server list request; value is the server index or
     // the EMatchMakingServerResponse.
     S_API void S_CALLTYPE MockHostServerListAnswer(int answer, int value)
     {
-        auto response = matchmakingServers.lastList;
-        auto request  = matchmakingServers.lastRequest;
-        answers.push_back([=] {
-            if (!*static_cast<int*>(request)) return;
-            if (answer == MOCK_LIST_RESPONDED) response->ServerResponded(request, value);
-            else if (answer == MOCK_LIST_FAILED)
-                response->ServerFailedToRespond(request, value);
-            else
-                response->RefreshComplete(request, EMatchMakingServerResponse(value));
+        WithMockServers([&](auto& servers) {
+            auto response = servers.lastList;
+            auto request  = servers.lastRequest;
+            answers.push_back([=] {
+                if (!*static_cast<int*>(request)) return;
+                if (answer == MOCK_LIST_RESPONDED) response->ServerResponded(request, value);
+                else if (answer == MOCK_LIST_FAILED)
+                    response->ServerFailedToRespond(request, value);
+                else
+                    response->RefreshComplete(request, EMatchMakingServerResponse(value));
+            });
         });
     }
     // Queues the answer of the last ping query: the server 0 details, or a failure.
     S_API void S_CALLTYPE MockHostPingAnswer(int responded)
     {
-        auto response = matchmakingServers.lastPing;
-        auto query    = matchmakingServers.lastQuery;
-        answers.push_back([=] {
-            if (!matchmakingServers.Answers(query)) return;
-            if (responded) response->ServerResponded(matchmakingServers.details);
-            else
-                response->ServerFailedToRespond();
+        WithMockServers([&](auto& servers) {
+            auto response = servers.lastPing;
+            auto query    = servers.lastQuery;
+            answers.push_back([=, &servers] {
+                if (!servers.Answers(query)) return;
+                if (responded) response->ServerResponded(servers.details);
+                else
+                    response->ServerFailedToRespond();
+            });
         });
     }
     // Queues an answer (MOCK_PLAYERS_*) of the last player query.
     S_API void S_CALLTYPE MockHostPlayersAnswer(int answer)
     {
-        auto response = matchmakingServers.lastPlayers;
-        auto query    = matchmakingServers.lastQuery;
-        answers.push_back([=] {
-            if (!matchmakingServers.Answers(query)) return;
-            if (answer == MOCK_PLAYERS_PLAYER) response->AddPlayerToList("player", 3, 1.5f);
-            else if (answer == MOCK_PLAYERS_FAILED)
-                response->PlayersFailedToRespond();
-            else
-                response->PlayersRefreshComplete();
+        WithMockServers([&](auto& servers) {
+            auto response = servers.lastPlayers;
+            auto query    = servers.lastQuery;
+            answers.push_back([=, &servers] {
+                if (!servers.Answers(query)) return;
+                if (answer == MOCK_PLAYERS_PLAYER) response->AddPlayerToList("player", 3, 1.5f);
+                else if (answer == MOCK_PLAYERS_FAILED)
+                    response->PlayersFailedToRespond();
+                else
+                    response->PlayersRefreshComplete();
+            });
         });
     }
     S_API int S_CALLTYPE MockHostStat(int which)
