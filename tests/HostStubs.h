@@ -1,6 +1,7 @@
 #pragma once
 // Empty implementations of every SteamUser023, SteamApps009, SteamGameServer015, SteamNetworkingSockets013,
-// SteamNetworkingUtils004, SteamMatchMaking009, SteamMatchMakingServers003, SteamFriends018 and SteamUtils011 method,
+// SteamNetworkingUtils004, SteamMatchMaking009, SteamMatchMakingServers003, SteamFriends018, SteamUtils011 and
+// SteamNetworking006 method,
 // generated from the Steamworks SDK v1.65 declarations. Mocks override the methods they exercise.
 #include <steam/steam_api.h>
 #include <steam/steam_gameserver.h>
@@ -398,4 +399,31 @@ public:
     ESteamHardwareType          IsRunningOnSteamHardware() override { return {}; }
     ESteamHardwareDefaultConfig GetSteamHardwareDefaultConfig() override { return {}; }
     bool                        IsRunningUnderProton() override { return {}; }
+};
+
+class StubNetworking : public ISteamNetworking
+{
+public:
+    bool                      SendP2PPacket(CSteamID steamIDRemote, const void* pubData, uint32 cubData, EP2PSend eP2PSendType, int nChannel) override { return {}; }
+    bool                      IsP2PPacketAvailable(uint32* pcubMsgSize, int nChannel) override { return {}; }
+    bool                      ReadP2PPacket(void* pubDest, uint32 cubDest, uint32* pcubMsgSize, CSteamID* psteamIDRemote, int nChannel) override { return {}; }
+    bool                      AcceptP2PSessionWithUser(CSteamID steamIDRemote) override { return {}; }
+    bool                      CloseP2PSessionWithUser(CSteamID steamIDRemote) override { return {}; }
+    bool                      CloseP2PChannelWithUser(CSteamID steamIDRemote, int nChannel) override { return {}; }
+    bool                      GetP2PSessionState(CSteamID steamIDRemote, P2PSessionState_t* pConnectionState) override { return {}; }
+    bool                      AllowP2PPacketRelay(bool bAllow) override { return {}; }
+    SNetListenSocket_t        CreateListenSocket(int nVirtualP2PPort, SteamIPAddress_t nIP, uint16 nPort, bool bAllowUseOfPacketRelay) override { return {}; }
+    SNetSocket_t              CreateP2PConnectionSocket(CSteamID steamIDTarget, int nVirtualPort, int nTimeoutSec, bool bAllowUseOfPacketRelay) override { return {}; }
+    SNetSocket_t              CreateConnectionSocket(SteamIPAddress_t nIP, uint16 nPort, int nTimeoutSec) override { return {}; }
+    bool                      DestroySocket(SNetSocket_t hSocket, bool bNotifyRemoteEnd) override { return {}; }
+    bool                      DestroyListenSocket(SNetListenSocket_t hSocket, bool bNotifyRemoteEnd) override { return {}; }
+    bool                      SendDataOnSocket(SNetSocket_t hSocket, void* pubData, uint32 cubData, bool bReliable) override { return {}; }
+    bool                      IsDataAvailableOnSocket(SNetSocket_t hSocket, uint32* pcubMsgSize) override { return {}; }
+    bool                      RetrieveDataFromSocket(SNetSocket_t hSocket, void* pubDest, uint32 cubDest, uint32* pcubMsgSize) override { return {}; }
+    bool                      IsDataAvailable(SNetListenSocket_t hListenSocket, uint32* pcubMsgSize, SNetSocket_t* phSocket) override { return {}; }
+    bool                      RetrieveData(SNetListenSocket_t hListenSocket, void* pubDest, uint32 cubDest, uint32* pcubMsgSize, SNetSocket_t* phSocket) override { return {}; }
+    bool                      GetSocketInfo(SNetSocket_t hSocket, CSteamID* pSteamIDRemote, int* peSocketStatus, SteamIPAddress_t* punIPRemote, uint16* punPortRemote) override { return {}; }
+    bool                      GetListenSocketInfo(SNetListenSocket_t hListenSocket, SteamIPAddress_t* pnIP, uint16* pnPort) override { return {}; }
+    ESNetSocketConnectionType GetSocketConnectionType(SNetSocket_t hSocket) override { return {}; }
+    int                       GetMaxPacketSize(SNetSocket_t hSocket) override { return {}; }
 };

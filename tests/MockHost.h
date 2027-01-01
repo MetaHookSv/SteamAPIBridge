@@ -29,6 +29,13 @@ struct MockHostForwardedData
     uint16_t cleanupPort;
     int      messagesReleased;
     int      fakeIPPorts;
+    // Legacy P2P packets and sessions.
+    uint64_t p2pSendSteamID;
+    uint32_t p2pSendBytes;
+    int      p2pSendType;
+    int      p2pSendChannel;
+    uint64_t p2pAcceptedSteamID;
+    uint64_t p2pClosedSteamID;
     int      debugLevel;
     int      snsFlags, snsKey, snsValue, snsScope, snsType;
     float    snsFloatValue;

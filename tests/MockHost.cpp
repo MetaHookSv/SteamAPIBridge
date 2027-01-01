@@ -499,6 +499,60 @@ public:
 
 SteamNetworkingFakeIPResult_t fakeIP{};
 
+// A legacy P2P packet waiting on a channel.
+struct P2PPacket
+{
+    uint64            sender;
+    int               channel;
+    std::vector<char> bytes;
+};
+std::deque<P2PPacket> p2pPackets;
+class Networking final : public StubNetworking
+{
+    static auto Find(int channel)
+    {
+        return std::find_if(p2pPackets.begin(), p2pPackets.end(), [&](const P2PPacket& packet) { return packet.channel == channel; });
+    }
+
+public:
+    // As Steam does, refuses unreliable packets above 1200 bytes.
+    bool SendP2PPacket(CSteamID user, const void*, uint32 bytes, EP2PSend type, int channel) override
+    {
+        forwarded.p2pSendSteamID = user.ConvertToUint64();
+        forwarded.p2pSendBytes   = bytes;
+        forwarded.p2pSendType    = type;
+        forwarded.p2pSendChannel = channel;
+        return type == k_EP2PSendReliable || bytes <= 1200;
+    }
+    bool IsP2PPacketAvailable(uint32* bytes, int channel) override
+    {
+        auto packet = Find(channel);
+        if (packet == p2pPackets.end()) return false;
+        *bytes = uint32(packet->bytes.size());
+        return true;
+    }
+    bool ReadP2PPacket(void* data, uint32 capacity, uint32* bytes, CSteamID* user, int channel) override
+    {
+        auto packet = Find(channel);
+        if (packet == p2pPackets.end()) return false;
+        *bytes = std::min(capacity, uint32(packet->bytes.size()));
+        std::memcpy(data, packet->bytes.data(), *bytes);
+        *user = CSteamID(packet->sender);
+        p2pPackets.erase(packet);
+        return true;
+    }
+    bool AcceptP2PSessionWithUser(CSteamID user) override
+    {
+        forwarded.p2pAcceptedSteamID = user.ConvertToUint64();
+        return true;
+    }
+    bool CloseP2PSessionWithUser(CSteamID user) override
+    {
+        forwarded.p2pClosedSteamID = user.ConvertToUint64();
+        return true;
+    }
+} networking;
+
 class NetworkingSockets;
 extern NetworkingSockets clientSockets, serverSockets;
 int                      snsMessages{};
@@ -1108,6 +1162,7 @@ extern "C"
         if (!std::strcmp(version, STEAMMATCHMAKING_INTERFACE_VERSION)) return &matchmaking;
         if (!std::strcmp(version, STEAMMATCHMAKINGSERVERS_INTERFACE_VERSION)) return &matchmakingServers;
         if (!std::strcmp(version, STEAMNETWORKINGSOCKETS_INTERFACE_VERSION)) return steamUser == 1 && snsInterfaces[0].sockets ? &clientSockets : nullptr;
+        if (!std::strcmp(version, STEAMNETWORKING_INTERFACE_VERSION)) return steamUser == 1 ? &networking : nullptr;
         // The global utilities (user 0) exist once the client is initialized.
         if (!std::strcmp(version, STEAMNETWORKINGUTILS_INTERFACE_VERSION)) return clientInitialized && !steamUser && snsInterfaces[0].utils ? &utils : nullptr;
         if (!std::strcmp(version, STEAMUTILS_INTERFACE_VERSION)) return clientInitialized && !steamUser ? &steamUtils : nullptr;
@@ -1333,6 +1388,11 @@ extern "C"
         else
             message->m_identityPeer.SetSteamID64(76561198000000004);
         fakeMessages.push_back(message);
+    }
+    // Queues a legacy P2P packet of bytes bytes from a user on a channel.
+    S_API void S_CALLTYPE MockHostQueueP2PPacket(uint64_t sender, int channel, int bytes)
+    {
+        p2pPackets.push_back({sender, channel, std::vector<char>(size_t(bytes), 'p')});
     }
     S_API void S_CALLTYPE MockHostSetFakeIP(int result, uint32_t ip, uint16_t port)
     {

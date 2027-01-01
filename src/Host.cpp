@@ -119,6 +119,7 @@ struct Host
     bool     pendingServerShutdown{}, pendingHostShutdown{};
     // FakeIP networking. utils is the client's, or the game server's when no client is initialized.
     ISteamNetworkingSockets*                             sockets{};
+    ISteamNetworking*                                    legacyP2P{};
     ISteamNetworkingSockets*                             serverSockets{};
     ISteamNetworkingUtils*                               utils{};
     bool                                                 utilsFromServer{};
@@ -265,6 +266,18 @@ struct HostCallback final : CCallbackBase
                 event.kind       = SB_CLIENT_AUTH_TICKET_RESPONSE;
                 event.authTicket = ticket->handle;
                 event.result     = p->m_eResult;
+                break;
+            }
+            case P2PSessionRequest_t::k_iCallback:
+                event.kind          = SB_CLIENT_P2P_SESSION_REQUEST;
+                event.friendSteamID = static_cast<P2PSessionRequest_t*>(payload)->m_steamIDRemote.ConvertToUint64();
+                break;
+            case P2PSessionConnectFail_t::k_iCallback:
+            {
+                auto p              = static_cast<P2PSessionConnectFail_t*>(payload);
+                event.kind          = SB_CLIENT_P2P_SESSION_FAIL;
+                event.friendSteamID = p->m_steamIDRemote.ConvertToUint64();
+                event.result        = p->m_eP2PSessionError;
                 break;
             }
             default:
@@ -603,6 +616,7 @@ SteamBridgeStatus SteamBridge_HostInit(const char* runtimePath, uint32_t initial
             h.matchmaking        = static_cast<ISteamMatchmaking*>(h.findUser(steamUser, STEAMMATCHMAKING_INTERFACE_VERSION));
             h.servers            = static_cast<ISteamMatchmakingServers*>(h.findUser(steamUser, STEAMMATCHMAKINGSERVERS_INTERFACE_VERSION));
             h.sockets            = static_cast<ISteamNetworkingSockets*>(h.findUser(steamUser, STEAMNETWORKINGSOCKETS_INTERFACE_VERSION));
+            h.legacyP2P          = static_cast<ISteamNetworking*>(h.findUser(steamUser, STEAMNETWORKING_INTERFACE_VERSION));
             // The networking utilities are global, not per user (SteamNetworkingUtils_SteamAPI).
             h.utils = static_cast<ISteamNetworkingUtils*>(h.findUser(0, STEAMNETWORKINGUTILS_INTERFACE_VERSION));
             // So are the Steam utilities (SteamUtils).
@@ -625,6 +639,8 @@ SteamBridgeStatus SteamBridge_HostInit(const char* runtimePath, uint32_t initial
             Register<FavoritesListChanged_t>(host.clientCallbacks, false);
             Register<PersonaStateChange_t>(host.clientCallbacks, false);
             Register<GetAuthSessionTicketResponse_t>(host.clientCallbacks, false);
+            Register<P2PSessionRequest_t>(host.clientCallbacks, false);
+            Register<P2PSessionConnectFail_t>(host.clientCallbacks, false);
             Register<SteamNetConnectionStatusChangedCallback_t>(host.clientCallbacks, false);
             Register<SteamRelayNetworkStatus_t>(host.clientCallbacks, false);
             // Session tickets need ISteamUser.
@@ -1155,6 +1171,44 @@ SteamBridgeStatus SteamBridge_FakeUDPPortScheduleCleanup(SteamBridgeFakeUDPPortH
     return SB_OK;
 }
 uint32_t          SteamBridge_IsFakeIPv4(uint32_t ip) { return host.utils && host.utils->GetIPv4FakeIPType(ip) > k_ESteamNetworkingFakeIPType_NotFake; }
+SteamBridgeStatus SteamBridge_P2PSend(uint64_t steamID, const void* data, uint32_t bytes, int32_t sendType, int32_t channel)
+{
+    const bool validType = sendType == SB_P2P_SEND_UNRELIABLE || sendType == SB_P2P_SEND_RELIABLE;
+    if (!steamID || !data || !bytes || !validType || channel < 0) return SB_INVALID_ARGUMENT;
+    if (!host.legacyP2P) return SB_UNAVAILABLE;
+    return Result(host.legacyP2P->SendP2PPacket(CSteamID(uint64(steamID)), data, bytes, EP2PSend(sendType), channel));
+}
+SteamBridgeStatus SteamBridge_P2PReceive(int32_t channel, void* data, uint32_t capacity, SteamBridgeP2PMessage* message)
+{
+    if (!message) return SB_INVALID_ARGUMENT;
+    *message = {};
+    if (channel < 0 || (capacity && !data)) return SB_INVALID_ARGUMENT;
+    if (!host.legacyP2P) return SB_UNAVAILABLE;
+    uint32 available{};
+    if (!host.legacyP2P->IsP2PPacketAvailable(&available, channel)) return SB_OK;
+    // Reading is the only way to drop a packet; Steam truncates it to the buffer.
+    const bool fits = available <= capacity;
+    char       dropped{};
+    uint32     bytes{};
+    CSteamID   sender;
+    if (!host.legacyP2P->ReadP2PPacket(fits ? data : &dropped, fits ? capacity : sizeof(dropped), &bytes, &sender, channel)) return SB_FAILED;
+    message->kind    = fits ? SB_P2P_MESSAGE : SB_P2P_TOO_LARGE;
+    message->bytes   = fits ? bytes : available;
+    message->steamID = sender.ConvertToUint64();
+    return SB_OK;
+}
+SteamBridgeStatus SteamBridge_P2PAcceptSession(uint64_t steamID)
+{
+    if (!steamID) return SB_INVALID_ARGUMENT;
+    if (!host.legacyP2P) return SB_UNAVAILABLE;
+    return Result(host.legacyP2P->AcceptP2PSessionWithUser(CSteamID(uint64(steamID))));
+}
+SteamBridgeStatus SteamBridge_P2PCloseSession(uint64_t steamID)
+{
+    if (!steamID) return SB_INVALID_ARGUMENT;
+    if (!host.legacyP2P) return SB_UNAVAILABLE;
+    return Result(host.legacyP2P->CloseP2PSessionWithUser(CSteamID(uint64(steamID))));
+}
 SteamBridgeStatus SteamBridge_NetworkingSetDebugOutput(int32_t level, SteamBridgeNetworkingDebugCallback callback)
 {
     if (!callback)
