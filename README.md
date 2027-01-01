@@ -116,7 +116,7 @@ only uses the game server functions.
 
 Host functions are not thread-safe; call them from the host's main thread. FakeIP port
 send, receive and cleanup may run on any thread while the port exists, as may legacy P2P
-send and receive while the client session exists, and the networking
+send and receive while the client session exists (one receiver per channel), and the networking
 diagnostics callback may run on any thread. Replacing or removing the diagnostics callback,
 and the shutdown that ends its session, wait until it no longer runs; the consumer may then
 unload it. Registering one keeps the bridge itself loaded for the rest of the process. The

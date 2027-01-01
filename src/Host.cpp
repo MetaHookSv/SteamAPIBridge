@@ -1171,6 +1171,7 @@ SteamBridgeStatus SteamBridge_FakeUDPPortScheduleCleanup(SteamBridgeFakeUDPPortH
     return SB_OK;
 }
 uint32_t          SteamBridge_IsFakeIPv4(uint32_t ip) { return host.utils && host.utils->GetIPv4FakeIPType(ip) > k_ESteamNetworkingFakeIPType_NotFake; }
+uint32_t          SteamBridge_P2PIsAvailable() { return host.legacyP2P != nullptr; }
 SteamBridgeStatus SteamBridge_P2PSend(uint64_t steamID, const void* data, uint32_t bytes, int32_t sendType, int32_t channel)
 {
     const bool validType = sendType == SB_P2P_SEND_UNRELIABLE || sendType == SB_P2P_SEND_RELIABLE;

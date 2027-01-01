@@ -132,6 +132,7 @@ constexpr uint64_t P2PUser = 76561198000000004;
 // Legacy P2P packets and session events of the client session.
 void LegacyP2P(const ClientEvents& events)
 {
+    assert(SteamBridge_P2PIsAvailable());
     char data[SB_P2P_MAX_UNRELIABLE_BYTES + 1]{};
     assert(SB_OK == SteamBridge_P2PSend(P2PUser, data, SB_P2P_MAX_UNRELIABLE_BYTES, SB_P2P_SEND_UNRELIABLE, 1));
     assert(P2PUser == forwarded()->p2pSendSteamID && SB_P2P_MAX_UNRELIABLE_BYTES == forwarded()->p2pSendBytes);
@@ -199,6 +200,7 @@ void Unavailable(const char* missing)
     assert(SB_UNAVAILABLE == SteamBridge_HostUseBreakpadCrashHandler(missing, "1", "Oct  7 2024", "19:00:27", 0));
     assert(SB_UNAVAILABLE == SteamBridge_HostSetBreakpadAppID(70));
     SteamBridgeP2PMessage message{};
+    assert(!SteamBridge_P2PIsAvailable());
     assert(SB_UNAVAILABLE == SteamBridge_P2PSend(P2PUser, "data", 4, SB_P2P_SEND_UNRELIABLE, 0));
     assert(SB_UNAVAILABLE == SteamBridge_P2PReceive(0, ticket, sizeof(ticket), &message));
     assert(SB_UNAVAILABLE == SteamBridge_P2PAcceptSession(P2PUser) && SB_UNAVAILABLE == SteamBridge_P2PCloseSession(P2PUser));

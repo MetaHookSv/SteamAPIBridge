@@ -357,8 +357,9 @@ extern "C"
     // Legacy peer-to-peer packets between users (ISteamNetworking), host mode, client session only.
     // Steam deprecated this interface; it is for games whose released versions speak nothing else.
     // It reaches neither FakeIPs nor SteamNetworkingSockets, but one session can use all of them.
-    // Send and Receive may run on any thread while the client session exists. Without the interface
-    // every call returns SB_UNAVAILABLE.
+    // Send and Receive may run on any thread while the client session exists, with at most one Receive
+    // per channel at a time; finish them before shutting the session down. Without the interface every
+    // call returns SB_UNAVAILABLE.
     enum
     {
         SB_P2P_NONE      = 0,
@@ -382,6 +383,8 @@ extern "C"
         uint32_t kind;
         uint32_t bytes;
     } SteamBridgeP2PMessage;
+    // Nonzero when the client session has the interface.
+    STEAMBRIDGE_API uint32_t STEAMBRIDGE_CALL SteamBridge_P2PIsAvailable(void);
     // Sending to a user also accepts that user's session. SB_OK means Steam took the packet; a user
     // that cannot be reached is reported later by SB_CLIENT_P2P_SESSION_FAIL.
     STEAMBRIDGE_API SteamBridgeStatus STEAMBRIDGE_CALL SteamBridge_P2PSend(uint64_t steamID, const void* data, uint32_t bytes, int32_t sendType, int32_t channel);
